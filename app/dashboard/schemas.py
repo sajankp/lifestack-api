@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from app.spending.schemas import BudgetSpotlightItem
+from app.spending.schemas import BudgetSpotlightItem, MonthBudgetStatus
 
 
 class TodosSummary(BaseModel):
@@ -49,6 +49,9 @@ class DashboardSummary(BaseModel):
     spending: SpendingSummary
     investing: InvestingSummary
     system: SystemSummary
+    # spec-113 §3: the month's single budget answer (spent / left / not covered), so Today needs no
+    # second call. None when spending is unavailable, and on an entry cached before this existed.
+    month_budget: MonthBudgetStatus | None = None
 
     model_config = ConfigDict(from_attributes=True, json_encoders={Decimal: str})
 

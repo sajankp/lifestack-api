@@ -216,3 +216,78 @@ async def test_spotlight_includes_category_budgets_and_the_uncovered_note(
     assert spotlight[1].category_group_id is None and spotlight[1].category_id is not None
     assert summary.spending.budgets_tracked == 3
     assert summary.spending.uncovered_spend == Decimal("692.05")
+
+
+# ---------------------------------------------------------------------------
+# spec-113 §3: Today reads the month's budget answer from the one dashboard call
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_summary_carries_the_month_budget_status(
+    service, mock_transaction_service, mock_budget_service
+):
+    mock_transaction_service.get_category_totals.return_value = {}
+    mock_budget_service.list_budgets.return_value = ([], 0)
+    food = _budget_line(name="Food", used_pct=90.0, limit="120", kind="category")
+    status = _budget_status(food)
+    status.covered_spend = Decimal("108.00")
+    status.covered_limit = Decimal("120.00")
+    status.uncovered_spend = Decimal("692.05")
+    status.used_pct = 90.0
+    status.total_spend = Decimal("800.05")
+    mock_budget_service.get_month_budget_status.return_value = status
+
+    summary = await service.get_summary(1)
+
+    assert summary.month_budget is not None
+    assert summary.month_budget.covered_limit == Decimal("120.00")
+    assert summary.month_budget.covered_spend == Decimal("108.00")
+    assert summary.month_budget.uncovered_spend == Decimal("692.05")
+    assert summary.month_budget.total_spend == Decimal("800.05")
+    assert summary.month_budget.used_pct == 90.0
+    assert len(summary.month_budget.lines) == 1
+    # Same numbers as the spending section: one answer, not two computations.
+    assert summary.spending.uncovered_spend == summary.month_budget.uncovered_spend
+
+
+@pytest.mark.asyncio
+async def test_month_budget_is_json_strings_for_money_so_the_cache_round_trips(
+    service, mock_transaction_service, mock_budget_service
+):
+    mock_transaction_service.get_category_totals.return_value = {}
+    mock_budget_service.list_budgets.return_value = ([], 0)
+    status = _budget_status()
+    status.uncovered_spend = Decimal("692.05")
+    mock_budget_service.get_month_budget_status.return_value = status
+
+    payload = (await service.get_summary(1)).model_dump(mode="json")
+
+    assert payload["month_budget"]["uncovered_spend"] == "692.05"
+    assert DashboardSummary.model_validate(payload).month_budget.uncovered_spend == Decimal(
+        "692.05"
+    )
+
+
+@pytest.mark.asyncio
+async def test_month_budget_is_none_when_the_spending_section_fails(
+    service, mock_transaction_service, mock_budget_service
+):
+    mock_transaction_service.get_category_totals.side_effect = RuntimeError("DB error")
+
+    summary = await service.get_summary(1)
+
+    assert summary.spending.status == "unavailable"
+    assert summary.month_budget is None
+
+
+def test_a_summary_cached_before_month_budget_existed_still_validates():
+    """The Redis entry outlives a deploy by up to its TTL; it has no month_budget key."""
+    old = {
+        "todos": {"status": "available"},
+        "spending": {"status": "available"},
+        "investing": {"status": "available"},
+        "system": {"generated_at": "2026-11-28T10:00:00Z"},
+    }
+
+    assert DashboardSummary.model_validate(old).month_budget is None

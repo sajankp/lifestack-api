@@ -100,6 +100,15 @@ async def test_one_budget_answer_across_pacing_summary_dashboard_and_briefing(
     (spot,) = dashboard["budget_spotlight"]
     assert spot["category_name"] == budgeted["name"]
     assert spot["utilization_pct"] == pytest.approx(90.0)
+    # ... and Today reads the same answer whole from the one dashboard call (spec-113 §3).
+    month_budget = (await client.get("/v1/dashboard/summary", cookies=cookies)).json()[
+        "month_budget"
+    ]
+    assert month_budget["used_pct"] == pytest.approx(90.0)
+    assert month_budget["covered_limit"] == "120.00"
+    assert month_budget["covered_spend"] == "108.00"
+    assert month_budget["uncovered_spend"] == "692.05"
+    assert month_budget["breached_count"] == 0
 
     # 4. Briefing: the same 90% crosses the 85% guardrail, as an actionable line
     briefing = (await client.get("/v1/dashboard/briefing", cookies=cookies)).json()

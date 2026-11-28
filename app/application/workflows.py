@@ -164,6 +164,7 @@ class DashboardSummaryWorkflow:
             todos_res = TodosSummary(status="unavailable")
 
         spending_res = SpendingSummary()
+        month_budget = None
         try:
             start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
             category_totals = await self.transaction_service.get_category_totals(
@@ -228,6 +229,7 @@ class DashboardSummaryWorkflow:
 
             spotlight_items.sort(key=lambda x: x.utilization_pct, reverse=True)
 
+            month_budget = budget_status
             spending_res = SpendingSummary(
                 status="available",
                 month_spent=month_spent,
@@ -266,6 +268,7 @@ class DashboardSummaryWorkflow:
             spending=spending_res,
             investing=investing_res,
             system=SystemSummary(generated_at=now),
+            month_budget=month_budget,
         )
 
 
