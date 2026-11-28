@@ -20,6 +20,7 @@ from app.investing.tax_whatif_service import (
     OpportunitiesReport,
     PriceInfo,
     SimulationOutcome,
+    TaxDatesReport,
 )
 
 DISCLAIMER = (
@@ -386,6 +387,110 @@ def opportunities_response(report: OpportunitiesReport) -> dict[str, Any]:
         "timezone": report.timezone,
         "total_saves_this_fy_inr": str(total_this_fy),
         "opportunities": this_fy,
+        "warnings": report.warnings,
+        "disclaimer": DISCLAIMER,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Tax dates (spec-113 §5.4)
+# --------------------------------------------------------------------------- #
+
+
+def _native(amount: Decimal, currency: str) -> str:
+    return f"{currency} {amount:,.2f}"
+
+
+def tax_dates_response(report: TaxDatesReport) -> dict[str, Any]:
+    """``GET /investing/tax/dates``: every upcoming date in one list, nearest first.
+
+    Each item is ``{kind, date, days_until, headline, detail, estimate}`` plus kind-specific
+    figures. ``estimate`` is true wherever the figure rests on the app's own data (advance tax is
+    the capital-gains estimate only; no advance tax payments are recorded).
+    """
+    today = report.as_of
+    items: list[dict[str, Any]] = []
+
+    for due in report.advance:
+        items.append({
+            "kind": "advance_tax",
+            "date": due.due_on.isoformat(),
+            "days_until": (due.due_on - today).days,
+            "headline": f"Advance tax due {_long_date(due.due_on)}",
+            "detail": (
+                f"About {_inr(due.outstanding_inr)} of this year's estimated capital-gains tax "
+                f"({due.cumulative_pct:.0f}% of {_inr(report.total_tax_inr or Decimal('0'))}) "
+                f"should be paid by then; this instalment alone is about "
+                f"{_inr(due.instalment_inr)}. No advance tax payments are recorded in the app, "
+                "so nothing has been deducted."
+            ),
+            "estimate": True,
+            "cumulative_pct": str(due.cumulative_pct),
+            "cumulative_inr": str(due.cumulative_inr),
+            "instalment_inr": str(due.instalment_inr),
+            "outstanding_inr": str(due.outstanding_inr),
+        })
+
+    for mark, account_name in report.lrs:
+        where = f" in {account_name}" if account_name else ""
+        items.append({
+            "kind": "lrs_repatriation",
+            "date": mark.repatriate_by.isoformat(),
+            "days_until": (mark.repatriate_by - today).days,
+            "headline": f"Foreign sale proceeds: act by {_long_date(mark.repatriate_by)}",
+            "detail": (
+                f"{_native(mark.unreinvested_native, mark.currency)} of the "
+                f"{_native(mark.proceeds_native, mark.currency)} from your {_long_date(mark.sold_on)} "
+                f"sale{where} has not been reinvested there. Proceeds not reinvested within "
+                "180 days should be brought back to India."
+            ),
+            "estimate": True,
+            "sold_on": mark.sold_on.isoformat(),
+            "account_name": account_name,
+            "currency": mark.currency,
+            "proceeds_native": str(mark.proceeds_native),
+            "unreinvested_native": str(mark.unreinvested_native),
+        })
+
+    for lt in report.long_term:
+        items.append({
+            "kind": "long_term",
+            "date": lt.long_term_from.isoformat(),
+            "days_until": lt.days_until,
+            "headline": f"{lt.symbol} turns long-term {_long_date(lt.long_term_from)}",
+            "detail": (
+                f"{_qty(lt.quantity)} units of {lt.symbol} become long-term from "
+                f"{_long_date(lt.long_term_from)}; a sale before then is taxed as short-term."
+            ),
+            "estimate": False,
+            "symbol": lt.symbol,
+            "quantity": _qty(lt.quantity),
+        })
+
+    for unlock in report.lock_in:
+        items.append({
+            "kind": "lock_in_end",
+            "date": unlock.unlocks_on.isoformat(),
+            "days_until": unlock.days_until,
+            "headline": f"{unlock.symbol} unlocks {_long_date(unlock.unlocks_on)}",
+            "detail": (
+                f"{_qty(unlock.quantity)} units of {unlock.symbol} come out of their lock-in on "
+                f"{_long_date(unlock.unlocks_on)}."
+            ),
+            "estimate": False,
+            "symbol": unlock.symbol,
+            "quantity": _qty(unlock.quantity),
+        })
+
+    items.sort(key=lambda i: (i["date"], i["kind"], i.get("symbol", "")))
+    return {
+        "status": report.baseline_status,
+        "as_of": today.isoformat(),
+        "fy": report.fy_label,
+        "timezone": report.timezone,
+        "horizon_days": report.horizon_days,
+        "estimated_tax_inr": _s(report.total_tax_inr),
+        "dates": items,
         "warnings": report.warnings,
         "disclaimer": DISCLAIMER,
     }

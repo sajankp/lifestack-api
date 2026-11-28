@@ -35,6 +35,7 @@ from app.investing.tax_whatif_views import (
     lot_listing_response,
     opportunities_response,
     simulation_response,
+    tax_dates_response,
 )
 
 router = APIRouter()
@@ -203,3 +204,27 @@ async def list_tax_opportunities(
         timezone_name=await _timezone_name(user_repo, current_user),
     )
     return opportunities_response(report)
+
+
+@router.get("/tax/dates")
+async def list_tax_dates(
+    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
+    current_user: Annotated[dict, Depends(get_current_user)],
+    user_repo: Annotated[UserRepository, Depends(get_user_repo)],
+    service: Annotated[TaxWhatIfService, Depends(get_investing_tax_whatif_service)],
+    horizon_days: int = 90,
+) -> dict[str, Any]:
+    """Read-only upcoming tax dates, nearest first.
+
+    Advance-tax instalments (from the estimate), the 180-day mark on foreign sale proceeds not
+    reinvested, lots turning long-term and ELSS-style lock-ins ending. ``horizon_days`` (1-365)
+    bounds the last two. The same dates feed the morning briefing when due within 7 days.
+    """
+    if not 1 <= horizon_days <= 365:
+        _raise(WhatIfError("invalid_number", "horizon_days must be between 1 and 365."))
+    report = await service.tax_dates(
+        workspace_id,
+        horizon_days=horizon_days,
+        timezone_name=await _timezone_name(user_repo, current_user),
+    )
+    return tax_dates_response(report)

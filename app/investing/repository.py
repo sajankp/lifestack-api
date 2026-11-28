@@ -397,6 +397,21 @@ class InvestingOrderRepository(BaseRepository[InvestingOrder]):
         )
         return result.scalars().all(), total
 
+    async def list_foreign_since(
+        self, workspace_id: int, since: datetime
+    ) -> Sequence[InvestingOrder]:
+        """Non-INR orders on or after ``since``, oldest first (the LRS 180-day marks)."""
+        result = await self.session.execute(
+            select(InvestingOrder)
+            .where(
+                InvestingOrder.workspace_id == workspace_id,
+                InvestingOrder.occurred_at >= since,
+                InvestingOrder.currency != "INR",
+            )
+            .order_by(InvestingOrder.occurred_at.asc(), InvestingOrder.id.asc())
+        )
+        return result.scalars().all()
+
     async def list_by_holding(
         self, workspace_id: int, symbol: str, account_id: int
     ) -> Sequence[InvestingOrder]:

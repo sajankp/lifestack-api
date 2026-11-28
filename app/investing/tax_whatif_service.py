@@ -20,13 +20,25 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.finance.models import Account
 from app.investing.models import Holding, HoldingPrice
 from app.investing.repository import HoldingPriceRepository, HoldingRepository, LotRepository
+from app.investing.tax.dates import (
+    LRS_WINDOW_DAYS,
+    AdvanceTaxDue,
+    ForeignTrade,
+    LockInEnd,
+    LongTermDate,
+    LrsMark,
+    advance_tax_due,
+    lock_in_end_dates,
+    long_term_dates,
+    lrs_repatriation_marks,
+)
 from app.investing.tax.engine import (
     REPORTING_CURRENCY,
     TaxEstimate,
@@ -267,6 +279,24 @@ class OpportunitiesReport:
     waits: list[tuple[WaitCandidate, HoldingContext]]
     exemption: ExemptionPlan | None
     exemption_contexts: dict[int, HoldingContext]
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TaxDatesReport:
+    """Upcoming tax dates, each an estimate on the data the app holds."""
+
+    as_of: date
+    timezone: str
+    fy_label: str
+    baseline_status: str
+    total_tax_inr: Decimal | None
+    horizon_days: int
+    advance: list[AdvanceTaxDue]
+    lrs: list[tuple[LrsMark, str]]
+    """Each mark with the name of the account it was sold in."""
+    long_term: list[LongTermDate]
+    lock_in: list[LockInEnd]
     warnings: list[str] = field(default_factory=list)
 
 
@@ -738,6 +768,69 @@ class TaxWhatIfService:
             warnings=warnings,
         )
 
+    async def tax_dates(
+        self,
+        workspace_id: int,
+        *,
+        horizon_days: int,
+        timezone_name: str | None,
+        now: datetime | None = None,
+    ) -> TaxDatesReport:
+        """Advance tax, LRS 180-day marks, long-term dates and ELSS unlocks, from ONE position."""
+        pos = await self._position(workspace_id, timezone_name, now)
+        snapshots = [c.snapshot for c in pos.contexts if c.snapshot.lots]
+        total_tax = pos.baseline.total_tax_inr if pos.baseline_ok else None
+        advance = (
+            advance_tax_due(total_tax, pos.fy_label, as_of=pos.today)
+            if total_tax is not None
+            else []
+        )
+
+        # Foreign sales still inside their 180 days, and the purchases that may reinvest them.
+        orders = await self.tax_service.order_repository.list_foreign_since(
+            workspace_id, pos.now - timedelta(days=LRS_WINDOW_DAYS + 1)
+        )
+        trades = [
+            ForeignTrade(
+                account_id=o.account_id,
+                currency=o.currency,
+                on=_aware(o.occurred_at).astimezone(pos.tz).date(),
+                amount=o.gross_amount,
+                is_sale=o.order_type == "sell",
+            )
+            for o in orders
+            if o.order_type in {"buy", "sell"}
+        ]
+        marks = lrs_repatriation_marks(trades, as_of=pos.today)
+        accounts = (
+            await self.tax_service.account_repository.get_by_ids(
+                workspace_id, {m.account_id for m in marks}
+            )
+            if marks
+            else {}
+        )
+        lrs = [(m, accounts[m.account_id].name if m.account_id in accounts else "") for m in marks]
+
+        warnings: list[str] = []
+        if not pos.baseline_ok:
+            warnings.append(
+                f"The {pos.fy_label} realised gains could not be computed "
+                f"({pos.baseline.status}), so advance tax is not shown."
+            )
+        return TaxDatesReport(
+            as_of=pos.today,
+            timezone=str(pos.tz),
+            fy_label=pos.fy_label,
+            baseline_status=pos.baseline.status,
+            total_tax_inr=total_tax,
+            horizon_days=horizon_days,
+            advance=advance,
+            lrs=lrs,
+            long_term=long_term_dates(snapshots, as_of=pos.today, horizon_days=horizon_days),
+            lock_in=lock_in_end_dates(snapshots, as_of=pos.today, horizon_days=horizon_days),
+            warnings=warnings,
+        )
+
     def _harvest_from(
         self, pos: TaxPosition, *, stcg_rate_percent: Decimal | None
     ) -> HarvestReport:
@@ -850,6 +943,7 @@ __all__ = [
     "HoldingContext",
     "LotListing",
     "OpportunitiesReport",
+    "TaxDatesReport",
     "PriceInfo",
     "SimulationOutcome",
     "TaxWhatIfService",
