@@ -297,9 +297,9 @@ _DOMAIN_WEEKLY_SUMMARY = 7
 _DOMAIN_FRESH_INSIGHTS = 8
 
 _INSIGHT_ENTITY_ROUTES = {
-    "spending_category_anomaly": "/spending",
-    "spending_budget_pace": "/spending",
-    "spending_category_recurring": "/spending",
+    "spending_category_anomaly": "/money/spending",
+    "spending_budget_pace": "/money/budget",
+    "spending_category_recurring": "/money/budget",
 }
 
 
@@ -538,7 +538,7 @@ class MorningBriefingWorkflow:
                     source=BriefingSource(
                         entity_type="budget_group" if is_group else "budget_category",
                         entity_public_id=str(entity_id) if entity_id else None,
-                        route="/spending?tab=budgets",
+                        route="/money/budget",
                     ),
                 )
             )
@@ -563,7 +563,7 @@ class MorningBriefingWorkflow:
                     source=BriefingSource(
                         entity_type="recurring_transaction",
                         entity_public_id=str(rule.public_id),
-                        route="/spending?tab=recurring",
+                        route="/money/budget",
                     ),
                 )
             )
@@ -607,7 +607,7 @@ class MorningBriefingWorkflow:
             BriefingLine(
                 severity="warning" if degraded else "info",
                 text=text,
-                source=BriefingSource(route="/investing"),
+                source=BriefingSource(route="/portfolio"),
             )
         ]
 
@@ -625,7 +625,7 @@ class MorningBriefingWorkflow:
                 source=BriefingSource(
                     entity_type="import_batch",
                     entity_public_id=str(top.public_id) if top else None,
-                    route="/imports",
+                    route="/settings/data",
                 ),
             )
         ]
@@ -648,7 +648,7 @@ class MorningBriefingWorkflow:
                 source=BriefingSource(
                     entity_type="weekly_summary",
                     entity_public_id=str(latest.public_id),
-                    route="/summaries",
+                    route="/",
                 ),
             )
         ]

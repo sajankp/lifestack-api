@@ -249,7 +249,7 @@ async def test_net_worth_line_degraded_valuation_is_warning(workflow, mock_inves
 
     result = await workflow.get_briefing(workspace_id=1, user_id=1)
 
-    line = next(line for line in result.lines if line.source.route == "/investing")
+    line = next(line for line in result.lines if line.source.route == "/portfolio")
     assert line.severity == "warning"
     assert "partial" in line.text
 
@@ -264,7 +264,7 @@ async def test_net_worth_line_current_valuation_is_info(workflow, mock_investing
 
     result = await workflow.get_briefing(workspace_id=1, user_id=1)
 
-    line = next(line for line in result.lines if line.source.route == "/investing")
+    line = next(line for line in result.lines if line.source.route == "/portfolio")
     assert line.severity == "info"
 
 
@@ -275,7 +275,7 @@ async def test_pending_review_line(workflow, mock_import_repo):
 
     result = await workflow.get_briefing(workspace_id=1, user_id=1)
 
-    line = next(line for line in result.lines if line.source.route == "/imports")
+    line = next(line for line in result.lines if line.source.route == "/settings/data")
     assert line.severity == "warning"
     assert "3 imports" in line.text
 
@@ -291,7 +291,7 @@ async def test_weekly_summary_within_freshness_window(workflow, mock_weekly_summ
 
     result = await workflow.get_briefing(workspace_id=1, user_id=1)
 
-    line = next(line for line in result.lines if line.source.route == "/summaries")
+    line = next(line for line in result.lines if line.source.route == "/")
     assert line.severity == "info"
     assert "2026-07-06" in line.text
 
@@ -307,7 +307,7 @@ async def test_weekly_summary_outside_freshness_window_omitted(workflow, mock_we
 
     result = await workflow.get_briefing(workspace_id=1, user_id=1)
 
-    assert not any(line.source.route == "/summaries" for line in result.lines)
+    assert not any(line.source.route == "/" for line in result.lines)
 
 
 @pytest.mark.asyncio
@@ -322,7 +322,7 @@ async def test_weekly_summary_read_is_omitted(workflow, mock_weekly_summary_repo
 
     result = await workflow.get_briefing(workspace_id=1, user_id=1)
 
-    assert not any(line.source.route == "/summaries" for line in result.lines)
+    assert not any(line.source.route == "/" for line in result.lines)
 
 
 @pytest.mark.asyncio
@@ -341,7 +341,7 @@ async def test_fresh_insight_lines_inherit_severity(workflow, mock_notification_
         line for line in result.lines if line.source.entity_type == "spending_category_anomaly"
     )
     assert line.severity == "warning"
-    assert line.source.route == "/spending"
+    assert line.source.route == "/money/spending"
     assert line.text == "Groceries spending is up this week"
 
 
@@ -398,7 +398,7 @@ async def test_section_failure_degrades_to_omission(workflow, mock_todo_service,
 
     # The todo section failed, but the import section still contributes —
     # one failing domain must not blank the whole briefing.
-    assert any(line.source.route == "/imports" for line in result.lines)
+    assert any(line.source.route == "/settings/data" for line in result.lines)
     assert result.all_clear is False
 
 
