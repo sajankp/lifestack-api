@@ -43,6 +43,7 @@ from app.investing.tax.gains import OrderView, TaxLot, order_total_fees
 from app.investing.tax.holding_period import as_day
 from app.investing.tax.regime import REGIMES as REGIME_SPECS
 from app.investing.tax.regime import RegimeSpec, RegimeType
+from app.investing.tax.set_off import CarryForwardRow
 from app.investing.tax.tax_profile import TaxProfile
 
 MONEY = Decimal("0.01")
@@ -238,6 +239,7 @@ def simulate_sale(
     app_fx_rates: dict[tuple[str, str], Decimal] | None = None,
     sell_fees: Decimal = ZERO,
     realised_lots: Sequence[TaxLot] = (),
+    carry_forward_rows: Sequence[CarryForwardRow] = (),
 ) -> SaleSimulation:
     """Simulate selling ``qty`` units at ``sale_price`` on ``sale_date``.
 
@@ -426,6 +428,7 @@ def simulate_sale(
             ),
             app_fx_rates=app_fx_rates or {},
             realised_lots=realised_lots,
+            carry_forward_rows=carry_forward_rows,
         )
 
     before: TaxEstimate | None = None
@@ -507,7 +510,13 @@ def simulate_sale(
             f"{fy_label}, leaving ₹{exemption_remaining} of the ₹{regime_spec.ltcg_exemption_inr} "
             f"exemption; this sale uses ₹{exemption_used}."
         )
-    assumptions.append("No prior-year losses applied.")
+    if carry_forward_rows:
+        assumptions.append(
+            f"Brought-forward losses recorded for {fy_label} are applied before this sale's tax "
+            "is worked out."
+        )
+    else:
+        assumptions.append("Brought-forward losses: none recorded.")
     if priced and gain_native < 0:
         assumptions.append(
             "A loss is set off across buckets, highest-taxed gain first (a long-term loss only "

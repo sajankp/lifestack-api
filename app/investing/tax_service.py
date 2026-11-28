@@ -16,8 +16,8 @@ from decimal import Decimal, InvalidOperation
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import ValidationError
-from app.finance.models import Account, WorkspaceTaxProfile
+from app.core.exceptions import ConflictError, NotFoundError, ValidationError
+from app.finance.models import Account, TaxLossCarryForward, WorkspaceTaxProfile
 from app.investing.models import Instrument
 from app.investing.repository import (
     InvestingOrderRepository,
@@ -35,6 +35,11 @@ from app.investing.tax.fy import current_fy_label, parse_fy_label
 from app.investing.tax.gains import OrderView
 from app.investing.tax.regime import RegimeSpec, RegimeType, classify_regime
 from app.investing.tax.tax_profile import TaxProfile
+from app.investing.tax_carry_forward import (
+    TaxLossCarryForwardRepository,
+    to_engine_row,
+    validate_carry_forward,
+)
 
 
 @dataclass
@@ -277,6 +282,7 @@ class TaxService:
         self.instrument_repository = instrument_repository
         self.fx_rate_repository = fx_rate_repository
         self.profile_repository = TaxProfileRepository(session)
+        self.carry_forward_repository = TaxLossCarryForwardRepository(session)
 
     # ------------------------------------------------------------ loading
 
@@ -486,7 +492,154 @@ class TaxService:
             profile=profile,
             regime_resolver=sync_resolver,
             app_fx_rates=app_fx,
+            carry_forward_rows=await self.carry_forward_rows(workspace_id, fy_label),
         )
+
+    # ------------------------------------------------- brought-forward losses
+
+    async def carry_forward_rows(self, workspace_id: int, fy_label: str):
+        """The engine's view of the rows recorded for ``fy_label`` (spec-114 §2.3)."""
+        rows = await self.carry_forward_repository.list_for_fy(workspace_id, fy_label)
+        return [to_engine_row(row) for row in rows]
+
+    async def list_carry_forward(
+        self, workspace_id: int, fy: str | None = None
+    ) -> tuple[str, list[TaxLossCarryForward]]:
+        fy_label = (fy or current_fy_label()).strip()
+        try:
+            parse_fy_label(fy_label)
+        except ValueError as exc:
+            raise ValidationError(detail=str(exc)) from None
+        return fy_label, await self.carry_forward_repository.list_for_fy(workspace_id, fy_label)
+
+    async def create_carry_forward(
+        self,
+        workspace_id: int,
+        *,
+        applies_to_fy: str,
+        arising_fy: str,
+        term: str,
+        amount_inr: str | Decimal,
+        note: str | None = None,
+    ) -> TaxLossCarryForward:
+        applies, arising, term, amount, note = validate_carry_forward(
+            applies_to_fy=applies_to_fy,
+            arising_fy=arising_fy,
+            term=term,
+            amount_inr=amount_inr,
+            note=note,
+        )
+        existing = await self.carry_forward_repository.get_by_key(
+            workspace_id, applies, arising, term
+        )
+        if existing is not None:
+            raise ConflictError(
+                detail=(
+                    f"A {term.replace('_', '-')} loss from FY {arising} is already recorded for "
+                    f"FY {applies}; update it instead."
+                )
+            )
+        return await self.carry_forward_repository.create(
+            TaxLossCarryForward(
+                workspace_id=workspace_id,
+                applies_to_fy=applies,
+                arising_fy=arising,
+                term=term,
+                amount_inr=amount,
+                note=note,
+            )
+        )
+
+    async def _carry_forward_or_404(
+        self, workspace_id: int, public_id: uuid.UUID
+    ) -> TaxLossCarryForward:
+        row = await self.carry_forward_repository.get_by_public_id(workspace_id, public_id)
+        if row is None:
+            raise NotFoundError(detail="Carry-forward loss not found")
+        return row
+
+    async def update_carry_forward(
+        self, workspace_id: int, public_id: uuid.UUID, changes: dict
+    ) -> TaxLossCarryForward:
+        row = await self._carry_forward_or_404(workspace_id, public_id)
+        merged = {
+            "applies_to_fy": row.applies_to_fy,
+            "arising_fy": row.arising_fy,
+            "term": row.term,
+            "amount_inr": row.amount_inr,
+            "note": row.note,
+            **changes,
+        }
+        applies, arising, term, amount, note = validate_carry_forward(**merged)
+        key_changed = (applies, arising, term) != (row.applies_to_fy, row.arising_fy, row.term)
+        if key_changed:
+            other = await self.carry_forward_repository.get_by_key(
+                workspace_id, applies, arising, term
+            )
+            if other is not None and other.id != row.id:
+                raise ConflictError(detail="Another loss is already recorded for that key.")
+        return await self.carry_forward_repository.update(
+            row,
+            applies_to_fy=applies,
+            arising_fy=arising,
+            term=term,
+            amount_inr=amount,
+            note=note,
+        )
+
+    async def delete_carry_forward(self, workspace_id: int, public_id: uuid.UUID) -> None:
+        row = await self._carry_forward_or_404(workspace_id, public_id)
+        await self.carry_forward_repository.delete(row)
+
+    async def upsert_carry_forward(
+        self,
+        workspace_id: int,
+        *,
+        applies_to_fy: str,
+        arising_fy: str,
+        term: str,
+        amount_inr: str | Decimal,
+        note: str | None = None,
+        dry_run: bool = False,
+    ) -> tuple[str, TaxLossCarryForward | None, dict]:
+        """Idempotent write on the unique key: ``(outcome, row, normalised_values)``.
+
+        ``outcome`` is ``created`` / ``updated`` / ``unchanged``; with ``dry_run`` nothing is
+        written and ``row`` is the existing row (or ``None``). Invalid input raises
+        ``ValidationError`` in both modes, so a dry run predicts the real run.
+        """
+        applies, arising, term, amount, note = validate_carry_forward(
+            applies_to_fy=applies_to_fy,
+            arising_fy=arising_fy,
+            term=term,
+            amount_inr=amount_inr,
+            note=note,
+        )
+        values = {
+            "applies_to_fy": applies,
+            "arising_fy": arising,
+            "term": term,
+            "amount_inr": amount,
+            "note": note,
+        }
+        existing = await self.carry_forward_repository.get_by_key(
+            workspace_id, applies, arising, term
+        )
+        if existing is None:
+            if dry_run:
+                return "created", None, values
+            row = await self.carry_forward_repository.create(
+                TaxLossCarryForward(workspace_id=workspace_id, **values)
+            )
+            return "created", row, values
+        # ``note`` is only replaced when one is supplied: omitting it keeps the existing text.
+        new_note = note if note is not None else existing.note
+        if Decimal(existing.amount_inr) == amount and existing.note == new_note:
+            return "unchanged", existing, values
+        if dry_run:
+            return "updated", existing, values
+        row = await self.carry_forward_repository.update(existing, amount_inr=amount, note=new_note)
+        return "updated", row, values
 
     # ------------------------------------------------------------- profile
 

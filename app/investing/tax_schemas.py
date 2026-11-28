@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+from decimal import Decimal
+
 from pydantic import BaseModel, ConfigDict, field_validator
 
 
@@ -212,3 +215,32 @@ class TaxProfileUpdate(BaseModel):
         if number < 0:
             raise ValueError("must not be negative")
         return value
+
+
+class TaxLossCarryForwardCreate(BaseModel):
+    """A loss the owner's return lets them bring into ``applies_to_fy`` (ITR Schedule CFL)."""
+
+    applies_to_fy: str
+    arising_fy: str
+    term: str
+    amount_inr: Decimal
+    note: str | None = None
+
+
+class TaxLossCarryForwardUpdate(BaseModel):
+    applies_to_fy: str | None = None
+    arising_fy: str | None = None
+    term: str | None = None
+    amount_inr: Decimal | None = None
+    note: str | None = None
+
+
+class TaxLossCarryForwardResponse(BaseModel):
+    public_id: str
+    applies_to_fy: str
+    arising_fy: str
+    term: str
+    amount_inr: str
+    note: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None

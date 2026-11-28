@@ -382,3 +382,50 @@ class WorkspaceTaxProfile(SQLModel, table=True):
     updated_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC), sa_type=sa.DateTime(timezone=True)
     )
+
+
+class TaxLossCarryForward(SQLModel, table=True):
+    """A capital loss brought into ``applies_to_fy`` from ``arising_fy`` (spec-114 §2.3).
+
+    The owner's filed return (ITR Schedule CFL) is the source of truth: carry-forward is only
+    allowed if that return was filed on time, which the app cannot know. The estimate reads these
+    rows, applies them after the current year's set-off, and never writes anything back.
+    """
+
+    __tablename__ = "tax_loss_carry_forward"
+
+    id: int | None = Field(default=None, primary_key=True)
+    public_id: uuid.UUID = Field(default_factory=uuid.uuid4, index=True, unique=True)
+    workspace_id: int = Field(foreign_key="workspaces.id", index=True)
+
+    applies_to_fy: str = Field(max_length=7)
+    """The FY the loss is brought into, e.g. ``2026-27``."""
+
+    arising_fy: str = Field(max_length=7)
+    """The FY the loss arose in; must be earlier than ``applies_to_fy``."""
+
+    term: str = Field(max_length=10)
+    """``short_term`` | ``long_term``."""
+
+    amount_inr: Decimal = Field(sa_type=sa.Numeric(precision=18, scale=2))
+    note: str | None = Field(default=None, max_length=200)
+
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC), sa_type=sa.DateTime(timezone=True)
+    )
+    updated_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC), sa_type=sa.DateTime(timezone=True)
+    )
+
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "workspace_id",
+            "applies_to_fy",
+            "arising_fy",
+            "term",
+            name="uq_tax_loss_carry_forward_key",
+        ),
+        sa.CheckConstraint("arising_fy < applies_to_fy", name="ck_tax_loss_cf_arising_before"),
+        sa.CheckConstraint("amount_inr > 0", name="ck_tax_loss_cf_amount_positive"),
+        sa.CheckConstraint("term IN ('short_term', 'long_term')", name="ck_tax_loss_cf_term"),
+    )

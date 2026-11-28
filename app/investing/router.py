@@ -90,6 +90,9 @@ from app.investing.service import (
 )
 from app.investing.tax.regime import REGIMES
 from app.investing.tax_schemas import (
+    TaxLossCarryForwardCreate,
+    TaxLossCarryForwardResponse,
+    TaxLossCarryForwardUpdate,
     TaxProfileResponse,
     TaxProfileUpdate,
     TaxRegimeResponse,
@@ -1353,6 +1356,68 @@ async def update_tax_profile(
         fx_overrides=dict(row.fx_overrides or {}),
         notes=row.notes,
     )
+
+
+def _carry_forward_response(row) -> TaxLossCarryForwardResponse:
+    return TaxLossCarryForwardResponse(
+        public_id=str(row.public_id),
+        applies_to_fy=row.applies_to_fy,
+        arising_fy=row.arising_fy,
+        term=row.term,
+        amount_inr=str(row.amount_inr),
+        note=row.note,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+@router.get("/tax/carry-forward", response_model=list[TaxLossCarryForwardResponse])
+async def list_tax_carry_forward(
+    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
+    tax_service: Annotated[TaxService, Depends(get_investing_tax_service)],
+    fy: str | None = None,
+) -> list[TaxLossCarryForwardResponse]:
+    """Losses brought into ``fy`` (default: the current FY), from the owner's filed return."""
+    _fy, rows = await tax_service.list_carry_forward(workspace_id, fy)
+    return [_carry_forward_response(row) for row in rows]
+
+
+@router.post(
+    "/tax/carry-forward",
+    response_model=TaxLossCarryForwardResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_tax_carry_forward(
+    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
+    tax_service: Annotated[TaxService, Depends(get_investing_tax_service)],
+    payload: TaxLossCarryForwardCreate,
+) -> TaxLossCarryForwardResponse:
+    """Record a brought-forward capital loss. 409 if that year/term is already recorded."""
+    row = await tax_service.create_carry_forward(workspace_id, **payload.model_dump())
+    return _carry_forward_response(row)
+
+
+@router.patch("/tax/carry-forward/{public_id}", response_model=TaxLossCarryForwardResponse)
+async def update_tax_carry_forward(
+    public_id: uuid.UUID,
+    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
+    tax_service: Annotated[TaxService, Depends(get_investing_tax_service)],
+    payload: TaxLossCarryForwardUpdate,
+) -> TaxLossCarryForwardResponse:
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(status_code=422, detail="No fields to update.")
+    row = await tax_service.update_carry_forward(workspace_id, public_id, changes)
+    return _carry_forward_response(row)
+
+
+@router.delete("/tax/carry-forward/{public_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_tax_carry_forward(
+    public_id: uuid.UUID,
+    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
+    tax_service: Annotated[TaxService, Depends(get_investing_tax_service)],
+) -> None:
+    await tax_service.delete_carry_forward(workspace_id, public_id)
 
 
 router.include_router(theme_router)

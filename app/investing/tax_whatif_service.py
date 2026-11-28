@@ -499,6 +499,7 @@ class TaxWhatIfService:
         # exactly the gains the real estimate shows.
         baseline = await self.tax_service.compute(workspace_id, fy=fy_label)
         realised = baseline.lots if baseline.status == "success" else []
+        carry_forward = await self.tax_service.carry_forward_rows(workspace_id, fy_label)
 
         currency = context.snapshot.currency
         pairs = {(sale_month_key(sale_date.date()), currency)}
@@ -514,6 +515,7 @@ class TaxWhatIfService:
             app_fx_rates=app_fx,
             sell_fees=sell_fees,
             realised_lots=realised,
+            carry_forward_rows=carry_forward,
         )
         warnings = list(context.warnings)
         if baseline.status != "success":

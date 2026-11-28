@@ -1,11 +1,12 @@
 """Capital-gains tax: summary, what-if sale, lot listing, harvesting and the tax profile."""
 
-from typing import Any
+from typing import Any, Literal
 
 from fastmcp import FastMCP
 
 from app.auth.models import User
 from app.core.database import postgres
+from app.core.exceptions import ValidationError
 from app.investing.tax_whatif_service import (
     WhatIfError,
     parse_decimal,
@@ -24,6 +25,20 @@ from app.mcp.support import services
 async def _user_timezone_name(session: Any, user_id: int) -> str | None:
     user = await session.get(User, user_id)
     return user.timezone if user is not None and user.timezone else None
+
+
+_DRY_RUN_OUTCOME = {"created": "would_create", "updated": "would_update", "unchanged": "unchanged"}
+
+
+def _carry_forward_item(row: Any) -> dict[str, Any]:
+    return {
+        "public_id": str(row.public_id),
+        "applies_to_fy": row.applies_to_fy,
+        "arising_fy": row.arising_fy,
+        "term": row.term,
+        "amount_inr": str(row.amount_inr),
+        "note": row.note,
+    }
 
 
 def _what_if_error(exc: WhatIfError) -> dict[str, Any]:
@@ -272,6 +287,89 @@ def register(mcp: FastMCP) -> None:
                 timezone_name=await _user_timezone_name(session, user_id),
             )
         return harvest_response(report, limit)
+
+    @mcp.tool
+    async def list_tax_loss_carry_forward(
+        workspace_id: int,
+        fy: str | None = None,
+    ) -> dict[str, Any]:
+        """List the capital losses recorded as brought forward into a financial year.
+
+        These come from the owner's filed return (ITR Schedule CFL) and are applied by
+        `get_tax_summary` after the current year's set-off, oldest first, when the tax
+        profile's `apply_carry_forward` is on. `fy` is a label such as "2026-27" and defaults
+        to the current one.
+        """
+        async with postgres.async_session_maker() as session:
+            await security.authorize_workspace(
+                session,
+                workspace_id,
+                required_scope="mcp:read",
+                tool="list_tax_loss_carry_forward",
+            )
+            try:
+                fy_label, rows = await services.tax_service(session).list_carry_forward(
+                    workspace_id, fy
+                )
+            except ValidationError as exc:
+                return {"status": "error", "code": "invalid", "message": exc.detail}
+        return {
+            "status": "success",
+            "fy": fy_label,
+            "items": [_carry_forward_item(row) for row in rows],
+        }
+
+    @mcp.tool
+    async def set_tax_loss_carry_forward(
+        workspace_id: int,
+        applies_to_fy: str,
+        arising_fy: str,
+        term: Literal["short_term", "long_term"],
+        amount_inr: str,
+        note: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Record a capital loss brought forward into `applies_to_fy` from `arising_fy`.
+
+        An upsert on (applies_to_fy, arising_fy, term), so repeating a call is harmless:
+        the result's `outcome` is `created`, `updated` or `unchanged`. `amount_inr` is a
+        decimal string above 0; `arising_fy` must be before `applies_to_fy`; the source of
+        truth is the owner's filed return (Schedule CFL), which the app cannot check.
+        With `dry_run` nothing is written: `status` is `dry_run` and `outcome` is
+        `would_create`, `would_update`, `unchanged` or `invalid`.
+        """
+        async with postgres.async_session_maker() as session:
+            await security.authorize_workspace(
+                session,
+                workspace_id,
+                required_scope="mcp:write",
+                tool="set_tax_loss_carry_forward",
+            )
+            try:
+                outcome, row, values = await services.tax_service(session).upsert_carry_forward(
+                    workspace_id,
+                    applies_to_fy=applies_to_fy,
+                    arising_fy=arising_fy,
+                    term=term,
+                    amount_inr=amount_inr,
+                    note=note,
+                    dry_run=dry_run,
+                )
+            except ValidationError as exc:
+                if dry_run:
+                    return {"status": "dry_run", "outcome": "invalid", "message": exc.detail}
+                return {"status": "error", "code": "invalid", "message": exc.detail}
+            if dry_run:
+                return {
+                    "status": "dry_run",
+                    "outcome": _DRY_RUN_OUTCOME[outcome],
+                    "item": {
+                        **{k: str(v) if v is not None else None for k, v in values.items()},
+                        "public_id": str(row.public_id) if row is not None else None,
+                    },
+                }
+            await session.commit()
+            return {"status": "success", "outcome": outcome, "item": _carry_forward_item(row)}
 
     @mcp.tool
     async def get_tax_profile(workspace_id: int) -> dict[str, Any]:

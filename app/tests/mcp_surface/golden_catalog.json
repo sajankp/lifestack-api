@@ -2832,6 +2832,41 @@
     },
     {
       "annotations": null,
+      "description": "List the capital losses recorded as brought forward into a financial year.\n\nThese come from the owner's filed return (ITR Schedule CFL) and are applied by\n`get_tax_summary` after the current year's set-off, oldest first, when the tax\nprofile's `apply_carry_forward` is on. `fy` is a label such as \"2026-27\" and defaults\nto the current one.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "fy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "workspace_id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "workspace_id"
+        ],
+        "type": "object"
+      },
+      "meta": null,
+      "name": "list_tax_loss_carry_forward",
+      "output_schema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "tags": [],
+      "title": null
+    },
+    {
+      "annotations": null,
       "description": "Read-only: a holding's open FIFO tax lots with their long-term countdown.\n\nPer lot: acquired date, quantity, cost per unit (fee-inclusive),\nwhether it is long-term today, and `days_to_long_term` (calendar\ndays until the first day a sale is long-term; 0 = already). The\nthreshold is 12 months for Indian-listed holdings and 24 for foreign\nones. Unrealised P&L is included when a stored price exists.\n\n`holding` is a holding public_id or a symbol (use `account_id` to\ndisambiguate a symbol held in several accounts). Lots are paged:\n`limit` 1-500, `offset` >= 0.",
       "input_schema": {
         "additionalProperties": false,
@@ -3729,6 +3764,65 @@
       },
       "meta": null,
       "name": "set_instrument_price",
+      "output_schema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "tags": [],
+      "title": null
+    },
+    {
+      "annotations": null,
+      "description": "Record a capital loss brought forward into `applies_to_fy` from `arising_fy`.\n\nAn upsert on (applies_to_fy, arising_fy, term), so repeating a call is harmless:\nthe result's `outcome` is `created`, `updated` or `unchanged`. `amount_inr` is a\ndecimal string above 0; `arising_fy` must be before `applies_to_fy`; the source of\ntruth is the owner's filed return (Schedule CFL), which the app cannot check.\nWith `dry_run` nothing is written: `status` is `dry_run` and `outcome` is\n`would_create`, `would_update`, `unchanged` or `invalid`.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "amount_inr": {
+            "type": "string"
+          },
+          "applies_to_fy": {
+            "type": "string"
+          },
+          "arising_fy": {
+            "type": "string"
+          },
+          "dry_run": {
+            "default": false,
+            "type": "boolean"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "term": {
+            "enum": [
+              "short_term",
+              "long_term"
+            ],
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "applies_to_fy",
+          "arising_fy",
+          "term",
+          "amount_inr"
+        ],
+        "type": "object"
+      },
+      "meta": null,
+      "name": "set_tax_loss_carry_forward",
       "output_schema": {
         "additionalProperties": true,
         "type": "object"
