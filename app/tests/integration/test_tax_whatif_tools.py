@@ -533,6 +533,11 @@ async def test_harvest_ranks_flags_stale_and_missing_prices_and_fx(
 ):
     ctx = await _register(client, "harvest")
     _as(monkeypatch, ctx["user_id"])
+    profile = await client.patch(
+        "/v1/investing/tax/profile",
+        json={"other_income": "3000000", "tax_regime": "new", "surcharge_override_pct": "0"},
+    )
+    assert profile.status_code == 200, profile.text
     usd = await _account(client, "us-broker", "USD")
     inr = await _account(client, "in-broker", "INR", market_scope="india")
     gbp = await _account(client, "uk-broker", "GBP")
@@ -543,6 +548,10 @@ async def test_harvest_ranks_flags_stale_and_missing_prices_and_fx(
     await _order(client, inr, "buy", "INFY", "100", "1000", old, "INR")
     await _order(client, inr, "buy", "NOPRICE", "10", "100", old, "INR")
     await _order(client, gbp, "buy", "VOD", "10", "100", old, "GBP")
+    # A realised foreign short-term gain this financial year: 10 x (130 - 100) = 300 USD = 28,500 INR.
+    sold_at = max(NOW - timedelta(days=10), _fy_start_utc(NOW))
+    await _order(client, usd, "buy", "GOOG", "10", "100", sold_at - timedelta(days=100), "USD")
+    await _order(client, usd, "sell", "GOOG", "10", "130", sold_at, "USD")
     ws = ctx["workspace_id"]
     await _set_price(ws, "AAPL", "80")  # loss: LT 200 USD, ST 350 USD
     await _set_price(ws, "INFY", "900", days_old=30)  # loss 10,000 INR, stale price
@@ -555,37 +564,45 @@ async def test_harvest_ranks_flags_stale_and_missing_prices_and_fx(
     for c in res["candidates"]:
         by_symbol.setdefault(c["symbol"], []).append(c)
 
-    # AAPL long-term lot: 200 USD x 12.5% = 25 USD = ₹2,375 at 95.
+    # AAPL short-term lot: 350 USD = 33,250 INR. The 28,500 INR foreign short-term gain absorbs
+    # 28,500 of it at 30% + 4% cess = 8,892; the other 4,750 would be carried forward.
+    aapl_st = next(c for c in by_symbol["AAPL"] if not c["is_long_term"])
+    assert Decimal(aapl_st["unrealised_loss_native"]) == Decimal("350.00")
+    assert Decimal(aapl_st["saves_now_inr"]) == Decimal("8892.00")
+    assert Decimal(aapl_st["tax_saved_inr"]) == Decimal("8892.00")
+    assert Decimal(aapl_st["tax_saved_native"]) == Decimal("93.60")  # 8,892 / 95
+    assert Decimal(aapl_st["adds_to_carry_forward_inr"]) == Decimal("4750.00")
+    assert aapl_st["price_is_stale"] is False
+    # AAPL long-term lot: 200 USD = 19,000 INR, but only a long-term gain can absorb it: none.
     aapl_lt = next(c for c in by_symbol["AAPL"] if c["is_long_term"])
     assert Decimal(aapl_lt["unrealised_loss_native"]) == Decimal("200.00")
-    assert Decimal(aapl_lt["tax_saved_native"]) == Decimal("25.00")
-    assert Decimal(aapl_lt["tax_saved_inr"]) == Decimal("2375.00")
-    assert aapl_lt["price_is_stale"] is False
-    # AAPL short-term lot is slab-dependent: unranked, no figure invented.
-    aapl_st = next(c for c in by_symbol["AAPL"] if not c["is_long_term"])
-    assert aapl_st["tax_saved_native"] is None and aapl_st["rate_percent"] is None
-    # INFY: LT, 10,000 x 12.5% = 1,250 INR, stale price flagged.
+    assert Decimal(aapl_lt["saves_now_inr"]) == Decimal("0.00")
+    assert Decimal(aapl_lt["adds_to_carry_forward_inr"]) == Decimal("19000.00")
+    # INFY: Indian long-term loss of 10,000 INR, nothing to absorb it; stale price flagged.
     infy = by_symbol["INFY"][0]
-    assert Decimal(infy["tax_saved_inr"]) == Decimal("1250.00")
+    assert Decimal(infy["saves_now_inr"]) == Decimal("0.00")
+    assert Decimal(infy["adds_to_carry_forward_inr"]) == Decimal("10000.00")
     assert infy["price_is_stale"] is True
     assert infy["price_date"] == (NOW - timedelta(days=30)).date().isoformat()
     assert any("INFY" in w for w in res["warnings"])
-    # VOD: no GBP rate -> native saving only, flagged.
+    # VOD: no GBP rate -> the INR engine diff cannot be worked out. Nothing is invented.
     vod = by_symbol["VOD"][0]
-    assert Decimal(vod["tax_saved_native"]) == Decimal("50.00")
-    assert vod["tax_saved_inr"] is None
+    assert Decimal(vod["unrealised_loss_native"]) == Decimal("400.00")
+    assert vod["saves_now_inr"] is None and vod["tax_saved_inr"] is None
+    assert vod["tax_saved_native"] is None and vod["adds_to_carry_forward_inr"] is None
     assert res["missing_fx_currencies"] == ["GBP"]
     # Missing price is reported, never guessed.
     skipped = {s["symbol"]: s["reason"] for s in res["skipped_holdings"]}
     assert skipped == {"NOPRICE": "no_price"}
-    # Ranking: INR-known savings first (largest first), then native-only, then unranked.
+    # Ranking: lots that save tax now, then zero-savers by loss carried forward, then unvalued.
     order = [(c["symbol"], c["is_long_term"]) for c in res["candidates"]]
-    assert order == [("AAPL", True), ("INFY", True), ("VOD", True), ("AAPL", False)]
+    assert order == [("AAPL", False), ("AAPL", True), ("INFY", True), ("VOD", True)]
 
-    # A supplied STCG rate ranks the foreign short-term lot.
-    ranked = await tools["harvest_candidates"](workspace_id=ws, stcg_rate_percent="30", limit=1)
+    # A supplied STCG rate overrides the slab: 28,500 x 10% x 1.04 = 2,964.
+    ranked = await tools["harvest_candidates"](workspace_id=ws, stcg_rate_percent="10", limit=1)
     assert ranked["returned"] == 1 and ranked["candidate_count"] == 4
     assert ranked["candidates"][0]["symbol"] == "AAPL"
+    assert Decimal(ranked["candidates"][0]["saves_now_inr"]) == Decimal("2964.00")
     assert await _counts() == before
 
 

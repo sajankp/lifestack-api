@@ -77,6 +77,7 @@ from app.investing.service import (
     PortfolioReportService,
 )
 from app.investing.tax_service import TaxService
+from app.investing.tax_whatif_service import TaxWhatIfService
 from app.investing.theme_repository import (
     HoldingThemeTagRepository,
     LatestConstituentSnapshotRepository,
@@ -616,6 +617,15 @@ async def get_investing_lot_repo(
     session: AsyncSession = Depends(get_db_session),
 ) -> LotRepository:
     return LotRepository(session)
+
+
+async def get_investing_tax_whatif_service(
+    tax_service: TaxService = Depends(get_investing_tax_service),
+    holding_repo: HoldingRepository = Depends(get_investing_holding_repo),
+    lot_repo: LotRepository = Depends(get_investing_lot_repo),
+    price_repo: HoldingPriceRepository = Depends(get_investing_holding_price_repo),
+) -> TaxWhatIfService:
+    return TaxWhatIfService(tax_service, holding_repo, lot_repo, price_repo)
 
 
 async def get_investing_corporate_action_repo(

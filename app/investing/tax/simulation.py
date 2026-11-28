@@ -25,8 +25,8 @@ converts to the workspace-local day gets local-day semantics.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
@@ -43,7 +43,7 @@ from app.investing.tax.gains import OrderView, TaxLot, order_total_fees
 from app.investing.tax.holding_period import as_day
 from app.investing.tax.regime import REGIMES as REGIME_SPECS
 from app.investing.tax.regime import RegimeSpec, RegimeType
-from app.investing.tax.set_off import CarryForwardRow
+from app.investing.tax.set_off import CarryForwardRow, tax_from_buckets
 from app.investing.tax.tax_profile import TaxProfile
 
 MONEY = Decimal("0.01")
@@ -87,15 +87,6 @@ def _lot_order(lot: LotSnapshot) -> tuple[datetime, bool, int]:
     # FIFO: acquisition time first, then the numeric lot id (string ids
     # would sort "10" before "2"). Synthetic lots (id None) sort last.
     return (lot.acquired_at, lot.lot_id is None, lot.lot_id or 0)
-
-
-def _percent_label(rate: Decimal | None) -> str:
-    """Render a rate as a percentage string without trailing zeros or
-    exponent notation (30.00 -> "30%", 12.50 -> "12.5%")."""
-    if rate is None:
-        return "marginal slab rate"
-    text = format(rate * Decimal("100"), "f")
-    return f"{text.rstrip('0').rstrip('.')}%"
 
 
 # --------------------------------------------------------------------------- #
@@ -678,7 +669,7 @@ def list_tax_lots(
 
 @dataclass(frozen=True)
 class HarvestCandidate:
-    """An unrealised-loss lot, ranked by the tax selling it would save."""
+    """An unrealised-loss lot, ranked by the tax selling it would save this year."""
 
     holding_id: int
     symbol: str
@@ -691,10 +682,22 @@ class HarvestCandidate:
     regime: RegimeType
     is_long_term: bool
     rate_pct: Decimal | None
-    """Tax rate at which the loss saves tax (None = slab-dependent)."""
+    """Effective rate the loss saves tax at (saved / loss, as a fraction); None = not valued."""
     tax_saved_native: Decimal | None
     tax_saved_inr: Decimal | None
     reason: str
+    saves_now_inr: Decimal | None = None
+    """Tax this year's estimate drops by if only this lot is sold now (spec-114 T3)."""
+    adds_to_carry_forward_inr: Decimal | None = None
+    """Loss this sale would add to what carries forward, because no gain can absorb it now."""
+    loss_inr: Decimal | None = None
+
+
+def _carried_out(computation) -> Decimal:
+    """Loss left over after this year's set-off: unabsorbed, plus brought-forward not used."""
+    unabsorbed = sum(computation.unabsorbed_loss.values(), ZERO)
+    unused_bf = sum((u.remaining_inr for u in computation.carry_forward_remaining), ZERO)
+    return unabsorbed + unused_bf
 
 
 def harvest_candidates(
@@ -704,32 +707,49 @@ def harvest_candidates(
     as_of: datetime | None = None,
     stcg_rate_pct: Decimal | None = None,
     fx_rates: dict[str, Decimal] | None = None,
+    realised_buckets: Mapping[tuple[RegimeType, str], Decimal] | None = None,
+    profile: TaxProfile | None = None,
+    carry_forward_rows: Sequence[CarryForwardRow] = (),
+    baseline_available: bool = True,
 ) -> list[HarvestCandidate]:
-    """Unrealised-loss lots across holdings, ranked by tax saved.
+    """Unrealised-loss lots across holdings, ranked by the tax realising them would save now.
 
-    A lot qualifies when its current price is below its cost basis. The
-    saving is loss x rate: the regime's LTCG rate (12.5%) for long-term
-    lots, the given STCG rate (or the regime's flat STCG rate, e.g. 20%
-    under Sec 111A) otherwise.
+    A lot qualifies when its current price is below its cost basis. Its saving is the engine diff
+    (spec-114): ``tax(this year so far) - tax(this year so far + this lot's loss)``, run through
+    :func:`tax_from_buckets` so set-off, the exemption and the slab behave exactly as in the
+    estimate. A loss no gain can absorb saves ``0`` now but adds to the carry-forward. Each lot is
+    valued on its own, not cumulatively. The realised position (``realised_buckets``, INR gain per
+    ``(regime, term)`` bucket) is computed once by the caller: no replay happens here.
 
-    Holdings may be in different currencies, so ranking is by the saving
-    in INR. ``fx_rates`` maps currency code to its INR rate (INR itself is
-    always 1). Ranking tiers, best first: lots with a known INR saving
-    (largest first); lots with a native saving but no rate for their
-    currency (not comparable across currencies, so ranked after); lots
-    whose rate is slab-dependent (foreign short-term), with
-    ``rate_pct``/``tax_saved`` None, last.
+    ``stcg_rate_pct`` still overrides the slab rate used for foreign short-term gains.
+    ``baseline_available=False`` (the year's gains could not be computed) values nothing.
+
+    Holdings may be in different currencies, so ranking is by the INR figure. ``fx_rates`` maps a
+    currency code to its INR rate (INR itself is always 1). Ranking tiers, best first: lots that
+    save tax now (largest first); lots valued at ``0`` now (largest carry-forward first); lots
+    that could not be valued because the baseline is unavailable (largest loss first); lots in a
+    currency with no rate (largest native loss first).
     """
     if as_of is None:
         as_of = datetime.now(UTC)
     rates = {code.upper(): rate for code, rate in (fx_rates or {}).items()}
     rates["INR"] = Decimal("1")
+    tax_profile = profile or TaxProfile()
+    if stcg_rate_pct is not None:
+        tax_profile = replace(tax_profile, slab_override_pct=stcg_rate_pct)
+    buckets = dict(realised_buckets or {})
+    base = (
+        tax_from_buckets(buckets, tax_profile, carry_forward_rows) if baseline_available else None
+    )
+    base_carried = _carried_out(base) if base is not None else ZERO
+
     candidates: list[HarvestCandidate] = []
     for holding in holdings:
         price = current_prices.get(holding.holding_id)
         if price is None:
             continue
         regime_spec = REGIME_SPECS[holding.regime]
+        fx_rate = rates.get(holding.currency.upper())
         for lot in holding.lots:
             if lot.quantity <= 0:
                 continue
@@ -738,35 +758,52 @@ def harvest_candidates(
                 continue
             loss = loss.quantize(MONEY)
             long_term = _holding_period(lot.acquired_at, as_of, regime_spec).is_long_term
-            if long_term:
-                rate = regime_spec.ltcg_rate_pct
-            elif stcg_rate_pct is not None:
-                rate = stcg_rate_pct
-            elif regime_spec.stcg_flat_rate_pct is not None:
-                rate = regime_spec.stcg_flat_rate_pct
-            else:
-                rate = None
-            tax_saved = (loss * rate).quantize(MONEY) if rate is not None else None
-            fx_rate = rates.get(holding.currency.upper())
-            tax_saved_inr = (
-                (tax_saved * fx_rate).quantize(MONEY)
-                if tax_saved is not None and fx_rate is not None
+            term = "long_term" if long_term else "short_term"
+            term_label = "Long-term" if long_term else "Short-term"
+            loss_inr = (loss * fx_rate).quantize(MONEY) if fx_rate is not None else None
+
+            saves_now: Decimal | None = None
+            adds: Decimal | None = None
+            if base is not None and loss_inr is not None:
+                key = (holding.regime, term)
+                after = tax_from_buckets(
+                    {**buckets, key: buckets.get(key, ZERO) - loss_inr},
+                    tax_profile,
+                    carry_forward_rows,
+                )
+                saves_now = max(ZERO, (base.total_tax_inr - after.total_tax_inr)).quantize(MONEY)
+                adds = max(ZERO, _carried_out(after) - base_carried).quantize(MONEY)
+            saved_native = (
+                (saves_now / fx_rate).quantize(MONEY)
+                if saves_now is not None and fx_rate is not None
                 else None
             )
-            rate_label = _percent_label(rate)
-            if long_term:
-                reason = (
-                    f"Long-term loss of {loss} at {rate_label} — realising it saves {tax_saved}."
+            effective_rate = (
+                (saves_now / loss_inr).quantize(Decimal("0.0001"))
+                if saves_now is not None and loss_inr
+                else None
+            )
+            if saves_now is None:
+                reason = f"{term_label} loss of {loss}. " + (
+                    "The year's realised gains could not be computed, so no saving is shown."
+                    if fx_rate is not None
+                    else "No INR rate for this currency, so no saving is shown."
                 )
-            elif rate is None:
+            elif saves_now > ZERO:
                 reason = (
-                    f"Short-term loss of {loss} at the marginal slab rate — "
-                    "tax saved depends on your total income (provide "
-                    "stcg_rate_pct to rank)."
+                    f"{term_label} loss of {loss} ({_inr(loss_inr)}): realising it saves "
+                    f"{_inr(saves_now)} this year."
+                    + (
+                        f" {_inr(adds)} more is banked as a loss to carry forward."
+                        if adds and adds > ZERO
+                        else ""
+                    )
                 )
             else:
                 reason = (
-                    f"Short-term loss of {loss} at {rate_label} — realising it saves {tax_saved}."
+                    f"{term_label} loss of {loss} ({_inr(loss_inr)}): saves nothing this year, "
+                    f"as no gain can absorb it; {_inr(adds)} would be added to the loss to carry "
+                    "forward (if the return is filed on time)."
                 )
             candidates.append(
                 HarvestCandidate(
@@ -779,19 +816,28 @@ def harvest_candidates(
                     unrealised_loss_native=loss,
                     regime=holding.regime,
                     is_long_term=long_term,
-                    rate_pct=rate,
-                    tax_saved_native=tax_saved,
-                    tax_saved_inr=tax_saved_inr,
+                    rate_pct=effective_rate,
+                    tax_saved_native=saved_native,
+                    tax_saved_inr=saves_now,
                     reason=reason,
+                    saves_now_inr=saves_now,
+                    adds_to_carry_forward_inr=adds,
+                    loss_inr=loss_inr,
                 )
             )
 
     def _rank(c: HarvestCandidate) -> tuple[int, Decimal, Decimal]:
-        if c.tax_saved_inr is not None:
-            return (0, -c.tax_saved_inr, -c.unrealised_loss_native)
-        if c.tax_saved_native is not None:
-            return (1, -c.tax_saved_native, -c.unrealised_loss_native)
-        return (2, ZERO, -c.unrealised_loss_native)
+        if c.saves_now_inr is not None and c.saves_now_inr > ZERO:
+            return (0, -c.saves_now_inr, -(c.loss_inr or ZERO))
+        if c.saves_now_inr is not None:
+            return (1, -(c.adds_to_carry_forward_inr or ZERO), -(c.loss_inr or ZERO))
+        if c.loss_inr is not None:
+            return (2, -c.loss_inr, ZERO)
+        return (3, -c.unrealised_loss_native, ZERO)
 
     candidates.sort(key=_rank)
     return candidates
+
+
+def _inr(amount: Decimal | None) -> str:
+    return f"₹{amount:,.2f}" if amount is not None else "an unknown INR amount"

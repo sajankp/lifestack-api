@@ -249,12 +249,17 @@ def register(mcp: FastMCP) -> None:
         """Read-only: unrealised-loss lots worth realising for tax, best first.
 
         Scans every non-zero holding's open lots against its latest stored
-        price, ranks loss lots by the tax the loss would save (converted to
-        INR so mixed currencies compare), and reports each lot's price date
-        and whether that price is stale. Holdings with no stored price or no
-        open lots are listed under `skipped_holdings`, never guessed. A
-        foreign short-term loss follows your slab, so it is ranked last
-        unless you pass `stcg_rate_percent` (e.g. "30").
+        price and ranks loss lots by the tax realising each one would save
+        THIS year (`saves_now_inr`): the drop in the year's estimated tax with
+        and without that lot's loss, after set-off and any recorded
+        brought-forward losses. A loss no gain can absorb saves nothing now
+        and is shown in `adds_to_carry_forward_inr` instead. Each lot is
+        valued on its own, in INR so mixed currencies compare; a currency with
+        no INR rate is not valued and ranks last. Each lot carries its price
+        date and whether that price is stale. Holdings with no stored price or
+        no open lots are listed under `skipped_holdings`, never guessed.
+        Foreign short-term gains use your slab; pass `stcg_rate_percent`
+        (e.g. "30") only to override it.
 
         `limit` 1-200 caps the returned candidates (candidate_count is the
         total).

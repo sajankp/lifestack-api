@@ -2056,7 +2056,7 @@
     },
     {
       "annotations": null,
-      "description": "Read-only: unrealised-loss lots worth realising for tax, best first.\n\nScans every non-zero holding's open lots against its latest stored\nprice, ranks loss lots by the tax the loss would save (converted to\nINR so mixed currencies compare), and reports each lot's price date\nand whether that price is stale. Holdings with no stored price or no\nopen lots are listed under `skipped_holdings`, never guessed. A\nforeign short-term loss follows your slab, so it is ranked last\nunless you pass `stcg_rate_percent` (e.g. \"30\").\n\n`limit` 1-200 caps the returned candidates (candidate_count is the\ntotal).",
+      "description": "Read-only: unrealised-loss lots worth realising for tax, best first.\n\nScans every non-zero holding's open lots against its latest stored\nprice and ranks loss lots by the tax realising each one would save\nTHIS year (`saves_now_inr`): the drop in the year's estimated tax with\nand without that lot's loss, after set-off and any recorded\nbrought-forward losses. A loss no gain can absorb saves nothing now\nand is shown in `adds_to_carry_forward_inr` instead. Each lot is\nvalued on its own, in INR so mixed currencies compare; a currency with\nno INR rate is not valued and ranks last. Each lot carries its price\ndate and whether that price is stale. Holdings with no stored price or\nno open lots are listed under `skipped_holdings`, never guessed.\nForeign short-term gains use your slab; pass `stcg_rate_percent`\n(e.g. \"30\") only to override it.\n\n`limit` 1-200 caps the returned candidates (candidate_count is the\ntotal).",
       "input_schema": {
         "additionalProperties": false,
         "properties": {

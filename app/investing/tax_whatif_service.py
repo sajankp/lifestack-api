@@ -29,6 +29,7 @@ from app.investing.models import Holding, HoldingPrice
 from app.investing.repository import HoldingPriceRepository, HoldingRepository, LotRepository
 from app.investing.tax.engine import REPORTING_CURRENCY, sale_month_key, specified_fx_date
 from app.investing.tax.fy import fy_label_for_date
+from app.investing.tax.regime import RegimeType
 from app.investing.tax.simulation import (
     HarvestCandidate,
     HoldingSnapshot,
@@ -218,6 +219,8 @@ class HarvestReport:
     missing_fx_currencies: list[str]
     holdings_considered: int
     warnings: list[str] = field(default_factory=list)
+    baseline_status: str = "success"
+    """Status of the year's realised-gains estimate the savings are valued against."""
 
 
 # --------------------------------------------------------------------------- #
@@ -481,15 +484,25 @@ class TaxWhatIfService:
         account_id: str | None,
         qty: Decimal,
         sale_date: datetime,
-        sale_price: Decimal,
+        sale_price: Decimal | None,
         sell_fees: Decimal,
         timezone_name: str | None,
         now: datetime | None = None,
     ) -> SimulationOutcome:
+        """``sale_price`` None means the holding's latest stored price (REST only; MCP passes one)."""
         tz = resolve_zone(timezone_name)
         now = now or datetime.now(UTC)
         today = local_today(tz, now)
         holding = await self.resolve_holding(workspace_id, holding_ref, account_id)
+        if sale_price is None:
+            stored = await self._prices(workspace_id, [holding.id], today)
+            latest = stored.get(holding.id)
+            if latest is None:
+                raise WhatIfError(
+                    "price_required",
+                    "No stored price for this holding; pass price.",
+                )
+            sale_price = latest.unit_price
         profile = await self.tax_service.load_profile(workspace_id)
         [context] = await self._contexts(workspace_id, [holding], profile, tz)
 
@@ -610,6 +623,16 @@ class TaxWhatIfService:
             else:
                 eligible.append(snap)
 
+        # The year's realised position is computed ONCE (one FIFO replay, the same computation
+        # get_tax_summary uses); each candidate is then priced by the pure engine, never by a
+        # replay of its own: the prod VM has 1 GB.
+        fy_label = fy_label_for_date(today)
+        baseline = await self.tax_service.compute(workspace_id, fy=fy_label)
+        baseline_ok = baseline.status == "success"
+        realised_buckets = {
+            (RegimeType(key.split(":", 1)[0]), key.split(":", 1)[1]): bucket.gain_inr
+            for key, bucket in baseline.buckets.items()
+        }
         candidates = harvest_candidates(
             eligible,
             {hid: p.unit_price for hid, p in prices.items()},
@@ -618,6 +641,10 @@ class TaxWhatIfService:
                 stcg_rate_percent / Decimal("100") if stcg_rate_percent is not None else None
             ),
             fx_rates={code: info.rate for code, info in fx.items()},
+            realised_buckets=realised_buckets,
+            profile=profile,
+            carry_forward_rows=await self.tax_service.carry_forward_rows(workspace_id, fy_label),
+            baseline_available=baseline_ok,
         )
 
         # Positions: the lot's FIFO rank within its holding.
@@ -644,6 +671,11 @@ class TaxWhatIfService:
             code for code in needed if code != REPORTING_CURRENCY and code not in fx
         )
         warnings: list[str] = []
+        if not baseline_ok:
+            warnings.append(
+                f"The {fy_label} realised gains could not be computed ({baseline.status}), so no "
+                "tax saving is shown; lots are ranked by size of loss."
+            )
         stale = sorted({r.context.snapshot.symbol for r in rows if r.price.is_stale})
         if stale:
             warnings.append(
@@ -653,7 +685,7 @@ class TaxWhatIfService:
             warnings.append(
                 "No stored INR rate for "
                 + ", ".join(missing_fx)
-                + "; those lots' tax saved is shown in native currency only and ranked last."
+                + "; those lots are not valued (no INR figure) and ranked last."
             )
         return HarvestReport(
             as_of=today,
@@ -664,6 +696,7 @@ class TaxWhatIfService:
             missing_fx_currencies=missing_fx,
             holdings_considered=len(contexts),
             warnings=warnings,
+            baseline_status=baseline.status,
         )
 
 

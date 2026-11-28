@@ -99,6 +99,7 @@ from app.investing.tax_schemas import (
     TaxSummaryResponse,
 )
 from app.investing.tax_service import TaxService
+from app.investing.tax_whatif_router import router as tax_whatif_router
 from app.investing.theme_router import router as theme_router
 from app.platform.repository import MembershipRepository, WorkspaceRepository
 
@@ -1420,4 +1421,5 @@ async def delete_tax_carry_forward(
     await tax_service.delete_carry_forward(workspace_id, public_id)
 
 
+router.include_router(tax_whatif_router)
 router.include_router(theme_router)

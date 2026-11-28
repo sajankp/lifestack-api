@@ -198,7 +198,7 @@ def simulation_response(outcome: SimulationOutcome) -> dict[str, Any]:
 
 
 def harvest_response(report: HarvestReport, limit: int) -> dict[str, Any]:
-    """``harvest_candidates``: unrealised-loss lots ranked by tax saved."""
+    """``harvest_candidates``: unrealised-loss lots ranked by the tax saved this year."""
     shown = report.rows[:limit]
     candidates = []
     for rank, row in enumerate(shown, start=1):
@@ -224,6 +224,9 @@ def harvest_response(report: HarvestReport, limit: int) -> dict[str, Any]:
             "rate_percent": (_s(c.rate_pct * Decimal("100")) if c.rate_pct is not None else None),
             "tax_saved_native": _s(c.tax_saved_native),
             "tax_saved_inr": _s(c.tax_saved_inr),
+            # spec-114: the saving is the engine diff, and a loss no gain can absorb is banked.
+            "saves_now_inr": _s(c.saves_now_inr),
+            "adds_to_carry_forward_inr": _s(c.adds_to_carry_forward_inr),
             "reason": c.reason,
         })
     return {
@@ -239,12 +242,17 @@ def harvest_response(report: HarvestReport, limit: int) -> dict[str, Any]:
         "missing_fx_currencies": report.missing_fx_currencies,
         "warnings": report.warnings,
         "assumptions": [
-            "tax_saved is loss x the statutory base rate (12.5% long-term; 20% Sec 111A "
-            "short-term, or the stcg_rate_percent you pass; foreign short-term follows your "
-            "slab so it is unranked unless you pass a rate). Cess, surcharge and the "
-            "₹1.25 lakh Sec 112A exemption are not modelled.",
-            "A loss only saves tax if you have gains to set it against in the same FY "
-            "(long-term loss only against long-term gain).",
+            "saves_now_inr is the drop in this year's estimated tax if only that lot is sold now: "
+            "the engine's tax on the year's realised gains, with and without the lot's loss. Losses "
+            "are set off against the highest-taxed gain first (a long-term loss only against "
+            "long-term gains), after any recorded brought-forward losses; surcharge, cess and the "
+            "₹1.25 lakh Sec 112A exemption are included. Foreign short-term gains use your slab "
+            "(or stcg_rate_percent if you pass one).",
+            "Each lot is valued on its own against the year so far. Selling several together saves "
+            "less than the sum when they compete for the same gains.",
+            "A loss that saves nothing now (no gain can absorb it) is shown in "
+            "adds_to_carry_forward_inr instead; it only carries forward if the return is filed on "
+            "time.",
             "Unrealised losses use the latest stored price (price_date shown); INR values use "
             "the latest stored market rate, not the Rule 115 rate.",
         ],
