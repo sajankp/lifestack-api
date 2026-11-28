@@ -13,7 +13,7 @@ import from a single authoritative location, and makes them available to the
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -141,3 +141,46 @@ def fx_rates_used(
         if rate is not None:
             rates[curr] = str(rate)
     return rates
+
+
+_CURRENCY_SYMBOLS = {"INR": "₹", "USD": "$", "GBP": "£", "EUR": "€"}
+_LAKH = Decimal("100000")
+_CRORE = Decimal("10000000")
+
+
+def _group_indian(whole: int) -> str:
+    """1234567 -> '12,34,567' (last three digits, then pairs)."""
+    digits = str(whole)
+    if len(digits) <= 3:
+        return digits
+    head, tail = digits[:-3], digits[-3:]
+    groups: list[str] = []
+    while len(head) > 2:
+        groups.insert(0, head[-2:])
+        head = head[:-2]
+    if head:
+        groups.insert(0, head)
+    return ",".join([*groups, tail])
+
+
+def format_money(amount: Decimal, currency: str, *, abbreviate: bool = False) -> str:
+    """Whole-unit display string for notification text (not a locale-aware UI formatter).
+
+    INR uses Indian digit grouping (₹1,02,813); with ``abbreviate`` a headline value from one lakh
+    up reads ``₹28.71L`` / ``₹1.25Cr``. Every other currency uses standard grouping and never
+    abbreviates; unknown codes are prefixed with the code (``CHF 1,500``). Negative amounts get
+    a leading ``-``.
+    """
+    code = currency.upper()
+    value = abs(amount).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    sign = "-" if amount < 0 and value != 0 else ""
+    symbol = _CURRENCY_SYMBOLS.get(code, f"{code} ")
+    if code != "INR":
+        return f"{sign}{symbol}{int(value):,}"
+    if abbreviate and value >= _CRORE:
+        scaled = (abs(amount) / _CRORE).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return f"{sign}{symbol}{scaled}Cr"
+    if abbreviate and value >= _LAKH:
+        scaled = (abs(amount) / _LAKH).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return f"{sign}{symbol}{scaled}L"
+    return f"{sign}{symbol}{_group_indian(int(value))}"

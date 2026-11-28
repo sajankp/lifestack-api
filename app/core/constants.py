@@ -28,6 +28,8 @@
 #   1017 – email_delivery_job
 #   1018 – job_failure_digest_job
 #   1019 – job_health_heartbeat_job
+#   1020 – monthly_summary_job
+#   1021 – weekly_wealth_push_job
 # ---------------------------------------------------------------------------
 
 ADVISORY_LOCK_BUDGET_GUARDRAILS: int = 1001
@@ -50,3 +52,4 @@ ADVISORY_LOCK_EMAIL_DELIVERY: int = 1017
 ADVISORY_LOCK_JOB_FAILURE_DIGEST: int = 1018
 ADVISORY_LOCK_JOB_HEALTH_HEARTBEAT: int = 1019
 ADVISORY_LOCK_MONTHLY_SUMMARY: int = 1020
+ADVISORY_LOCK_WEEKLY_WEALTH_PUSH: int = 1021

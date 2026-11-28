@@ -184,6 +184,13 @@ class Settings(BaseSettings):
     BRIEFING_JOB_HOUR_UTC: int = 23
     BRIEFING_JOB_MINUTE_UTC: int = 45
 
+    # Weekly net-worth push (spec-115 §2.5). Saturday morning in India is Friday in UTC:
+    # Fri 23:50 UTC = Sat 05:20 IST, after the 23:15 net-worth snapshot and 23:45 briefing.
+    WEEKLY_WEALTH_PUSH_ENABLED: bool = True
+    WEEKLY_WEALTH_PUSH_DOW_UTC: str = "fri"
+    WEEKLY_WEALTH_PUSH_HOUR_UTC: int = 23
+    WEEKLY_WEALTH_PUSH_MINUTE_UTC: int = 50
+
     # Dashboard insights (spec-058). The week-over-week spending-spike detector produced
     # notifications the owner never acts on (spec-115 §2.3), so it is off by default; the
     # budget-pace and recurring-candidate detectors are unaffected.

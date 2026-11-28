@@ -21,8 +21,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.company_identity_merge import merge_company_identities
-from app.application.insights import generate_workspace_insights
+from app.application.insights import _resolve_primary_user_id, generate_workspace_insights
 from app.application.reference_data_loader import load_reference_securities
+from app.application.weekly_wealth import build_weekly_wealth_body
 from app.application.workflows import (
     MorningBriefingWorkflow,
     build_job_failure_digest_email,
@@ -68,11 +69,19 @@ from app.core.constants import (
     ADVISORY_LOCK_SESSION_CLEANUP,
     ADVISORY_LOCK_TODO_REMINDER,
     ADVISORY_LOCK_WEEKLY_SUMMARY,
+    ADVISORY_LOCK_WEEKLY_WEALTH_PUSH,
 )
 from app.core.database import postgres
 from app.core.job_failures import record_job_failure, resolve_job_failures
 from app.core.retry import TRANSIENT_JOB_EXCEPTIONS, RetryPolicy, retry_async
-from app.finance.repository import AccountRepository, FinanceSettingRepository, FxRateRepository
+from app.finance.period_change import PeriodChangeService, resolve_period_window
+from app.finance.repository import (
+    AccountRepository,
+    FinanceSettingRepository,
+    FxRateRepository,
+    NetWorthSnapshotRepository,
+    PeriodChangeRepository,
+)
 from app.health.measurements.service import MeasurementService
 from app.health.repository import (
     MedicationEventRepository,
@@ -1595,6 +1604,55 @@ async def morning_briefing_job(workspace_id: int | None = None) -> None:
     await run_workspace_job(
         job_name="morning_briefing_job",
         lock_key=MORNING_BRIEFING_LOCK_KEY,
+        process_workspace=_process_workspace,
+        workspace_id=workspace_id,
+    )
+
+
+# Advisory lock key — see app.core.constants for the full registry
+WEEKLY_WEALTH_LOCK_KEY = ADVISORY_LOCK_WEEKLY_WEALTH_PUSH
+
+
+async def weekly_wealth_push_job(workspace_id: int | None = None) -> None:
+    """Cron-triggered Saturday-morning push (spec-115 §2.5): one ``weekly_wealth`` notification
+    per workspace with the week's net-worth and investment change, new money split out.
+
+    Runs Friday 23:50 UTC (= Saturday 05:20 IST), after the 23:15 snapshot and 23:45 briefing.
+    Nothing is written when the change is ``unavailable``. Push defaults ON for users with an
+    active subscription (``NotificationService.notify``); the owner can switch the category off
+    on the Notifications page.
+    """
+
+    async def _process_workspace(session: AsyncSession, workspace: Workspace) -> None:
+        if workspace.id is None:
+            return
+        user_id = await _resolve_primary_user_id(session, workspace.id)
+        if user_id is None:
+            logger.warning("weekly_wealth_push_no_members", workspace_id=workspace.id)
+            return
+        user = await UserRepository(session).get_by_id(user_id)
+        start, end = resolve_period_window(period="week", tz_name=user.timezone if user else None)
+        change = await PeriodChangeService(
+            NetWorthSnapshotRepository(session),
+            PeriodChangeRepository(session),
+            FxRateRepository(session),
+        ).get_change(workspace.id, start, end)
+        if change.status == "unavailable":
+            logger.info("weekly_wealth_push_skipped_unavailable", workspace_id=workspace.id)
+            return
+        await NotificationService(NotificationRepository(session)).notify(
+            workspace_id=workspace.id,
+            user_id=user_id,
+            category="weekly_wealth",
+            severity="info",
+            title="Your week",
+            body=build_weekly_wealth_body(change),
+            module="finance",
+        )
+
+    await run_workspace_job(
+        job_name="weekly_wealth_push_job",
+        lock_key=WEEKLY_WEALTH_LOCK_KEY,
         process_workspace=_process_workspace,
         workspace_id=workspace_id,
     )
