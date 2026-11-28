@@ -23,6 +23,7 @@ import structlog
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.notifications.models import Notification
 from app.notifications.repository import NotificationRepository
 from app.notifications.service import NotificationService
@@ -397,7 +398,8 @@ async def _detect_recurring_candidates(
 async def generate_workspace_insights(
     session: AsyncSession, workspace: Workspace, *, today: date | None = None
 ) -> None:
-    """Run all three detectors for a single workspace, in its own session/transaction
+    """Run the detectors for a single workspace (spending-spike only when
+    ``INSIGHT_SPENDING_ANOMALY_ENABLED``), in its own session/transaction
     (caller — ``dashboard_insights_job`` via ``run_workspace_job`` — owns that boundary).
 
     ``today`` defaults to the real current date; tests pass an explicit value
@@ -417,6 +419,7 @@ async def generate_workspace_insights(
     if today is None:
         today = datetime.now(UTC).date()
 
-    await _detect_spending_anomalies(session, workspace, user_id, notification_service, today)
+    if settings.INSIGHT_SPENDING_ANOMALY_ENABLED:
+        await _detect_spending_anomalies(session, workspace, user_id, notification_service, today)
     await _detect_budget_pace(session, workspace, user_id, notification_service, today)
     await _detect_recurring_candidates(session, workspace, user_id, notification_service, today)

@@ -184,6 +184,11 @@ class Settings(BaseSettings):
     BRIEFING_JOB_HOUR_UTC: int = 23
     BRIEFING_JOB_MINUTE_UTC: int = 45
 
+    # Dashboard insights (spec-058). The week-over-week spending-spike detector produced
+    # notifications the owner never acts on (spec-115 §2.3), so it is off by default; the
+    # budget-pace and recurring-candidate detectors are unaffected.
+    INSIGHT_SPENDING_ANOMALY_ENABLED: bool = False
+
     # Health Memory v1 (spec-069)
     HEALTH_DOSE_GRACE_HOURS: int = 4  # owner-confirmed grace window before a dose reads as "missed"
     HEALTH_REMINDER_INTERVAL_MINUTES: int = 5
