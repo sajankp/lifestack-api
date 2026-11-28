@@ -167,7 +167,8 @@ class TestIncrementalExemption:
         assert result.tax_before_inr == Decimal("9750.00")
         assert result.tax_after_inr == Decimal("5850.00")
         assert result.tax_inr == Decimal("-3900.00")
-        assert any("cross-bucket" in a for a in result.assumptions)
+        # spec-114: the note used to say cross-bucket set-off was "not modelled"; it is now.
+        assert any("set off across buckets" in a for a in result.assumptions)
 
     def test_realised_lots_from_another_fy_are_ignored(self):
         buy = _order("buy", "b-o", "1000", "100", "2024-01-01T00:00:00+00:00")

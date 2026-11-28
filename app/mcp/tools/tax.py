@@ -43,8 +43,11 @@ def register(mcp: FastMCP) -> None:
 
         Returns the LTCG and STCG buckets with their tax, the per-lot
         detail, the FX rates used (with their source), and the assumptions
-        behind the number. This is an estimate, not a filing-ready
-        liability.
+        behind the number. Losses are set off across buckets, highest-taxed
+        gain first: each bucket shows `set_off_inr` and `taxable_inr`, and the
+        result lists `set_off_steps`, the `unabsorbed_loss` and the
+        `carry_forward` rows used, remaining and expired. This is an
+        estimate, not a filing-ready liability.
 
         `fy` is an Indian financial year label such as "2026-27" and
         defaults to the current one.
@@ -113,6 +116,10 @@ def register(mcp: FastMCP) -> None:
             ],
             "assumptions": estimate.assumptions,
             "disclaimers": estimate.disclaimers,
+            # spec-114: the same set-off fields as GET /investing/tax/summary.
+            "unabsorbed_loss": {k: str(v) for k, v in estimate.unabsorbed_loss.items()},
+            "set_off_steps": estimate.set_off_steps,
+            "carry_forward": estimate.carry_forward,
         }
 
     @mcp.tool

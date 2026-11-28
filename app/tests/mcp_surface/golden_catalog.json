@@ -1880,7 +1880,7 @@
     },
     {
       "annotations": null,
-      "description": "Get the capital gains tax estimate for a workspace and financial year.\n\nReturns the LTCG and STCG buckets with their tax, the per-lot\ndetail, the FX rates used (with their source), and the assumptions\nbehind the number. This is an estimate, not a filing-ready\nliability.\n\n`fy` is an Indian financial year label such as \"2026-27\" and\ndefaults to the current one.",
+      "description": "Get the capital gains tax estimate for a workspace and financial year.\n\nReturns the LTCG and STCG buckets with their tax, the per-lot\ndetail, the FX rates used (with their source), and the assumptions\nbehind the number. Losses are set off across buckets, highest-taxed\ngain first: each bucket shows `set_off_inr` and `taxable_inr`, and the\nresult lists `set_off_steps`, the `unabsorbed_loss` and the\n`carry_forward` rows used, remaining and expired. This is an\nestimate, not a filing-ready liability.\n\n`fy` is an Indian financial year label such as \"2026-27\" and\ndefaults to the current one.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {

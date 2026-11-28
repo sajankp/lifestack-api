@@ -1186,6 +1186,9 @@ def _tax_summary_response(estimate) -> TaxSummaryResponse:
             "tax": str(bucket.tax),
             "sell_count": bucket.sell_count,
             "lot_count": bucket.lot_count,
+            "set_off_inr": str(bucket.set_off_inr),
+            "carry_forward_set_off_inr": str(bucket.carry_forward_set_off_inr),
+            "taxable_inr": str(bucket.taxable_inr),
         }
         for key, bucket in estimate.buckets.items()
     }
@@ -1241,6 +1244,9 @@ def _tax_summary_response(estimate) -> TaxSummaryResponse:
         reconciliation_failures=estimate.reconciliation_failures,
         missing_fx_rates=estimate.missing_fx_rates,
         message=estimate.message,
+        unabsorbed_loss={k: str(v) for k, v in estimate.unabsorbed_loss.items()},
+        set_off_steps=estimate.set_off_steps,
+        carry_forward=estimate.carry_forward,
     )
 
 

@@ -17,6 +17,41 @@ class TaxBucketResponse(BaseModel):
     tax: str
     sell_count: int
     lot_count: int
+    # spec-114: what set-off did to this bucket. ``taxable_inr`` is what the rate applies to.
+    set_off_inr: str = "0"
+    carry_forward_set_off_inr: str = "0"
+    taxable_inr: str = "0"
+
+
+class TaxSetOffStepResponse(BaseModel):
+    """``amount_inr`` of ``loss_from`` set off against ``applied_to`` at ``rate_pct`` (a fraction)."""
+
+    loss_from: str
+    applied_to: str
+    amount_inr: str
+    rate_pct: str
+
+
+class TaxUnabsorbedLossResponse(BaseModel):
+    short_term: str = "0"
+    long_term: str = "0"
+
+
+class TaxCarryForwardRowResponse(BaseModel):
+    public_id: str | None = None
+    applies_to_fy: str
+    arising_fy: str
+    term: str
+    amount_inr: str
+    used_inr: str
+    remaining_inr: str
+    note: str | None = None
+
+
+class TaxCarryForwardSummaryResponse(BaseModel):
+    used: list[TaxCarryForwardRowResponse] = []
+    remaining: list[TaxCarryForwardRowResponse] = []
+    expired: list[TaxCarryForwardRowResponse] = []
 
 
 class TaxFxRateResponse(BaseModel):
@@ -77,6 +112,9 @@ class TaxSummaryResponse(BaseModel):
     reconciliation_failures: list[dict[str, str]] = []
     missing_fx_rates: list[dict[str, str]] = []
     message: str | None = None
+    unabsorbed_loss: TaxUnabsorbedLossResponse = TaxUnabsorbedLossResponse()
+    set_off_steps: list[TaxSetOffStepResponse] = []
+    carry_forward: TaxCarryForwardSummaryResponse = TaxCarryForwardSummaryResponse()
 
 
 class TaxRegimeResponse(BaseModel):

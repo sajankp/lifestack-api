@@ -488,7 +488,8 @@ def simulate_sale(
     if priced and holding.regime == RegimeType.indian:
         cap = regime_spec.ltcg_exemption_inr
         realised_ltcg = _bucket_gain(before, RegimeType.indian, "long_term")
-        exemption_remaining = max(ZERO, cap - max(ZERO, realised_ltcg))
+        # Exemption left after the year's set-off: losses reach the exempt slice last (spec-114).
+        exemption_remaining = max(ZERO, cap - _bucket_exemption(before, RegimeType.indian))
         exemption_used = _bucket_exemption(after, RegimeType.indian) - _bucket_exemption(
             before, RegimeType.indian
         )
@@ -509,8 +510,8 @@ def simulate_sale(
     assumptions.append("No prior-year losses applied.")
     if priced and gain_native < 0:
         assumptions.append(
-            "A loss is netted only within its own regime/term bucket; cross-bucket "
-            "set-off (e.g. short-term loss against long-term gain) is not modelled."
+            "A loss is set off across buckets, highest-taxed gain first (a long-term loss only "
+            "against long-term gains); whatever no gain can absorb saves nothing this year."
         )
     if fx_rate is not None:
         specified = specified_fx_date(sale_day.date())
