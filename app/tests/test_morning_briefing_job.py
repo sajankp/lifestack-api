@@ -1,10 +1,10 @@
 """Integration tests for morning_briefing_job (spec-067)."""
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 import pytest
 import sqlalchemy as sa
-import structlog.testing
 from sqlalchemy import select
 
 from app.application.jobs import MORNING_BRIEFING_LOCK_KEY, morning_briefing_job
@@ -138,7 +138,9 @@ async def test_morning_briefing_job_skips_info_only_briefing_and_logs_why(
             )
         )
 
-    with structlog.testing.capture_logs() as logs:
+    # Patch the module logger rather than structlog.testing.capture_logs: jobs.py's logger is
+    # cached on first use, so capture_logs misses it once any earlier test has logged.
+    with patch("app.application.jobs.logger") as job_logger:
         await morning_briefing_job(workspace_id=604)
 
     async with postgres.async_session_maker() as session:
@@ -148,10 +150,13 @@ async def test_morning_briefing_job_skips_info_only_briefing_and_logs_why(
             )
         )
         assert result.scalars().all() == []
-    skipped = [log for log in logs if log["event"] == "morning_briefing_skipped_nothing_actionable"]
+    skipped = [
+        call
+        for call in job_logger.info.call_args_list
+        if call.args == ("morning_briefing_skipped_nothing_actionable",)
+    ]
     assert len(skipped) == 1
-    assert skipped[0]["workspace_id"] == 604
-    assert skipped[0]["log_level"] == "info"
+    assert skipped[0].kwargs == {"workspace_id": 604}
 
 
 @pytest.mark.asyncio
