@@ -1,5 +1,5 @@
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
@@ -7,6 +7,8 @@ import pytest
 
 from app.application.workflows import MorningBriefingWorkflow
 from app.dashboard.schemas import BriefingResponse
+from app.investing.tax.dates import AdvanceTaxDue, LockInEnd, LongTermDate, LrsMark
+from app.investing.tax_whatif_service import TaxDatesReport
 from app.spending.schemas import MonthBudgetLine, MonthBudgetStatus
 
 
@@ -787,3 +789,157 @@ async def test_overflow_note_is_actionable_only_when_it_hides_an_actionable_line
     assert not any("Rent" in line.text for line in result.lines)
     assert overflow.actionable is True
     assert result.all_clear is False
+
+
+# ---------------------------------------------------------------------------
+# spec-113 §5.4: tax dates due within 7 days are actionable briefing lines
+# ---------------------------------------------------------------------------
+
+TODAY = date(2026, 11, 28)
+
+
+def _tax_report(
+    *,
+    advance: list[AdvanceTaxDue] | None = None,
+    lrs: list[tuple[LrsMark, str]] | None = None,
+    long_term: list[LongTermDate] | None = None,
+    lock_in: list[LockInEnd] | None = None,
+) -> TaxDatesReport:
+    return TaxDatesReport(
+        as_of=TODAY,
+        timezone="Asia/Kolkata",
+        fy_label="2026-27",
+        baseline_status="success",
+        total_tax_inr=Decimal("100000"),
+        horizon_days=7,
+        advance=advance or [],
+        lrs=lrs or [],
+        long_term=long_term or [],
+        lock_in=lock_in or [],
+    )
+
+
+def _advance(days: int, outstanding: str = "75000.00") -> AdvanceTaxDue:
+    return AdvanceTaxDue(
+        due_on=TODAY + timedelta(days=days),
+        cumulative_pct=Decimal("75"),
+        cumulative_inr=Decimal("75000.00"),
+        instalment_inr=Decimal("30000.00"),
+        outstanding_inr=Decimal(outstanding),
+    )
+
+
+def _with_tax(workflow, report: TaxDatesReport | Exception):
+    service = MagicMock()
+    service.tax_dates = (
+        AsyncMock(side_effect=report)
+        if isinstance(report, Exception)
+        else AsyncMock(return_value=report)
+    )
+    workflow.tax_whatif_service = service
+    return service
+
+
+@pytest.mark.asyncio
+async def test_without_a_tax_service_there_are_no_tax_lines(workflow):
+    result = await workflow.get_briefing(workspace_id=1, user_id=1)
+    assert result.all_clear is True and result.lines == []
+
+
+@pytest.mark.asyncio
+async def test_advance_tax_due_soon_is_an_actionable_warning(workflow):
+    _with_tax(workflow, _tax_report(advance=[_advance(3)]))
+    result = await workflow.get_briefing(workspace_id=1, user_id=1)
+    [line] = result.lines
+    assert line.severity == "warning" and line.actionable is True
+    assert "Advance tax due in 3 days" in line.text and "75,000.00" in line.text
+    assert "estimate" in line.text
+    assert line.source.route == "/portfolio/tax"
+    assert result.all_clear is False
+
+
+@pytest.mark.asyncio
+async def test_phrasing_for_today_and_tomorrow(workflow):
+    _with_tax(workflow, _tax_report(advance=[_advance(0), _advance(1)]))
+    texts = [line.text for line in (await workflow.get_briefing(1, 1)).lines]
+    assert any("due today" in t for t in texts) and any("due tomorrow" in t for t in texts)
+
+
+@pytest.mark.asyncio
+async def test_nothing_outstanding_means_no_advance_tax_line(workflow):
+    _with_tax(workflow, _tax_report(advance=[_advance(3, outstanding="0.00")]))
+    assert (await workflow.get_briefing(1, 1)).lines == []
+
+
+@pytest.mark.asyncio
+async def test_dates_beyond_a_week_are_left_out(workflow):
+    _with_tax(workflow, _tax_report(advance=[_advance(8)]))
+    assert (await workflow.get_briefing(1, 1)).lines == []
+
+
+@pytest.mark.asyncio
+async def test_lrs_mark_is_a_warning_with_the_amount_to_reinvest(workflow):
+    mark = LrsMark(
+        account_id=1,
+        currency="USD",
+        sold_on=TODAY - timedelta(days=175),
+        repatriate_by=TODAY + timedelta(days=5),
+        proceeds_native=Decimal("1300.00"),
+        unreinvested_native=Decimal("1300.00"),
+    )
+    _with_tax(workflow, _tax_report(lrs=[(mark, "us-broker")]))
+    [line] = (await workflow.get_briefing(1, 1)).lines
+    assert line.severity == "warning" and line.actionable is True
+    assert "USD 1,300.00" in line.text and "in 5 days" in line.text
+
+
+@pytest.mark.asyncio
+async def test_long_term_and_unlock_dates_are_actionable_info(workflow):
+    _with_tax(
+        workflow,
+        _tax_report(
+            long_term=[
+                LongTermDate(
+                    holding_id=1,
+                    symbol="INFY",
+                    long_term_from=TODAY + timedelta(days=2),
+                    quantity=Decimal("10"),
+                    days_until=2,
+                )
+            ],
+            lock_in=[
+                LockInEnd(
+                    holding_id=2,
+                    symbol="ELSSFND",
+                    unlocks_on=TODAY + timedelta(days=6),
+                    quantity=Decimal("5"),
+                    days_until=6,
+                )
+            ],
+        ),
+    )
+    lines = (await workflow.get_briefing(1, 1)).lines
+    assert {line.severity for line in lines} == {"info"}
+    assert all(line.actionable for line in lines)
+    texts = " | ".join(line.text for line in lines)
+    assert "INFY turns long-term in 2 days" in texts and "ELSSFND unlocks in 6 days" in texts
+
+
+@pytest.mark.asyncio
+async def test_the_briefing_asks_for_the_cheap_path(workflow):
+    """The Today page loads the briefing: no replay unless an instalment is within a week."""
+    service = _with_tax(workflow, _tax_report())
+    await workflow.get_briefing(workspace_id=7, user_id=1)
+    service.tax_dates.assert_awaited_once()
+    kwargs = service.tax_dates.await_args.kwargs
+    assert kwargs["horizon_days"] == 7 and kwargs["advance_within_days"] == 7
+
+
+@pytest.mark.asyncio
+async def test_a_failing_tax_service_drops_only_its_lines(workflow, mock_todo_service):
+    mock_todo_service.get_summary_counts.return_value = (3, 2)
+    mock_todo_service.get_overdue_items.return_value = [MagicMock(title="Pay rent")]
+    _with_tax(workflow, RuntimeError("boom"))
+    result = await workflow.get_briefing(workspace_id=1, user_id=1)
+    assert any("overdue" in line.text.lower() for line in result.lines)
+    assert not any(line.source.route == "/portfolio/tax" for line in result.lines)

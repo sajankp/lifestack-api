@@ -1028,6 +1028,7 @@ async def get_morning_briefing_workflow(
     weekly_summary_repo: WeeklySummaryRepository = Depends(get_weekly_summary_repo),
     finance_setting_repo: FinanceSettingRepository = Depends(get_finance_setting_repo),
     health_service: HealthService = Depends(get_health_service),
+    tax_whatif_service: TaxWhatIfService = Depends(get_investing_tax_whatif_service),
 ) -> MorningBriefingWorkflow:
     return MorningBriefingWorkflow(
         todo_service=todo_service,
@@ -1039,6 +1040,7 @@ async def get_morning_briefing_workflow(
         weekly_summary_repo=weekly_summary_repo,
         finance_setting_repo=finance_setting_repo,
         health_service=health_service,
+        tax_whatif_service=tax_whatif_service,
     )
 
 

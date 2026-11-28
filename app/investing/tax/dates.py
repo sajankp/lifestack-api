@@ -56,6 +56,19 @@ class AdvanceTaxDue:
     """Cumulative less advance tax recorded, never negative."""
 
 
+def advance_tax_dates(fy_label: str, *, as_of: date) -> list[date]:
+    """The instalment dates of ``fy_label`` still ahead (a date equal to ``as_of`` counts).
+
+    Needs no estimate, so a caller can tell whether the year's tax must be worked out at all.
+    """
+    start_year = parse_fy_label(fy_label)[0].year
+    days = [
+        date(start_year + (1 if month < 4 else 0), month, day)
+        for month, day, _pct in ADVANCE_TAX_SCHEDULE
+    ]
+    return [d for d in days if d >= as_of]
+
+
 def advance_tax_due(
     total_tax_inr: Decimal,
     fy_label: str,

@@ -9,11 +9,15 @@ from __future__ import annotations
 
 from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
 from httpx import AsyncClient
 
+from app.investing.tax import engine as tax_engine
+from app.investing.tax.dates import advance_tax_dates
+from app.investing.tax.fy import fy_label_for_date
 from app.tests.integration.test_tax_whatif_tools import (
     NOW,
     _account,
@@ -189,3 +193,55 @@ async def test_dates_are_sorted_nearest_first(client: AsyncClient):
 
     dates = [d["date"] for d in (await _get(client))["dates"]]
     assert dates == sorted(dates) and len(dates) >= 2
+
+
+# ------------------------------------------------------------- the briefing
+
+BRIEFING = "/v1/dashboard/briefing"
+_INSTALMENT_NEAR = any(
+    (d - TODAY_IST).days <= 7
+    for d in advance_tax_dates(fy_label_for_date(TODAY_IST), as_of=TODAY_IST)
+)
+
+
+@pytest.mark.asyncio
+async def test_a_date_due_within_a_week_reaches_the_briefing(client: AsyncClient):
+    ctx = await _setup(client, "dates-brief")
+    # Bought 362 days ago: an Indian lot turns long-term in about four days.
+    await _order(
+        client, ctx["account"], "buy", "INFY", "10", "100", NOW - timedelta(days=362), "INR"
+    )
+
+    res = await client.get(BRIEFING)
+
+    assert res.status_code == 200, res.text
+    lines = [ln for ln in res.json()["lines"] if ln["source"]["route"] == "/portfolio/tax"]
+    [line] = lines
+    assert "INFY turns long-term in" in line["text"]
+    assert line["actionable"] is True
+    assert res.json()["all_clear"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(_INSTALMENT_NEAR, reason="an advance-tax instalment is within 7 days today")
+async def test_the_briefing_does_no_fifo_replay_when_no_instalment_is_near(client: AsyncClient):
+    """Today loads the briefing; the year's estimate (the replay) is only for an instalment."""
+    ctx = await _setup(client, "dates-brief-cheap")
+    sold_at = max(NOW - timedelta(days=10), _fy_start_utc(NOW))
+    await _order(
+        client, ctx["account"], "buy", "INFY", "100", "100", sold_at - timedelta(days=200), "INR"
+    )
+    await _order(client, ctx["account"], "sell", "INFY", "100", "1100", sold_at, "INR")
+
+    calls = 0
+    real = tax_engine.replay_fifo_lots
+
+    def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real(*args, **kwargs)
+
+    with patch.object(tax_engine, "replay_fifo_lots", counting):
+        assert (await client.get(BRIEFING)).status_code == 200
+
+    assert calls == 0

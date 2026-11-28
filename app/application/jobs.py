@@ -97,8 +97,13 @@ from app.investing.repository import (
     HoldingPriceRepository,
     HoldingRepository,
     InstrumentRepository,
+    InvestingOrderRepository,
+    LotRepository,
     PortfolioSnapshotRepository,
+    ReferenceSecurityRepository,
 )
+from app.investing.tax_service import TaxService
+from app.investing.tax_whatif_service import TaxWhatIfService
 from app.notifications.email import send_email
 from app.notifications.repository import NotificationRepository
 from app.notifications.service import NotificationService
@@ -1578,6 +1583,19 @@ async def morning_briefing_job(workspace_id: int | None = None) -> None:
                 MeasurementService.from_session(session),
             ),
             user_repo=UserRepository(session),
+            tax_whatif_service=TaxWhatIfService(
+                TaxService(
+                    session=session,
+                    order_repository=InvestingOrderRepository(session),
+                    reference_repository=ReferenceSecurityRepository(session),
+                    account_repository=account_repo,
+                    instrument_repository=instrument_repo,
+                    fx_rate_repository=fx_rate_repo,
+                ),
+                holding_repo,
+                LotRepository(session),
+                holding_price_repo,
+            ),
         )
 
         briefing = await workflow.get_briefing(workspace.id, user_id)
