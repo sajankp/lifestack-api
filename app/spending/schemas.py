@@ -244,8 +244,9 @@ class BudgetCreate(BaseModel):
 
     @model_validator(mode="after")
     def validate_scope_and_dates(self) -> "BudgetCreate":
-        if (self.category_id is None) == (self.category_group_id is None):
-            raise ValueError("Exactly one of category_id or category_group_id must be set")
+        # Neither set is the overall monthly limit (spec-113 §4.2).
+        if self.category_id is not None and self.category_group_id is not None:
+            raise ValueError("Set at most one of category_id or category_group_id")
         if self.end_month is not None and self.end_month < self.start_month:
             raise ValueError("end_month must be greater than or equal to start_month")
         return self
@@ -510,7 +511,7 @@ class BudgetPerformanceResponse(BaseModel):
 class MonthBudgetLine(BaseModel):
     """One active budget row, as a category line or a group line (spec-115 §2.1)."""
 
-    kind: Literal["category", "group"]
+    kind: Literal["category", "group", "overall"]
     category_id: uuid.UUID | None = None
     category_name: str | None = None
     category_group_id: uuid.UUID | None = None
@@ -537,6 +538,9 @@ class MonthBudgetStatus(BaseModel):
     month: str
     as_of: date
     lines: list[MonthBudgetLine] = Field(default_factory=list)
+    # The optional overall monthly limit: its own line over *all* spend, kept out of ``lines``,
+    # ``covered_limit`` and ``breached_count`` so the covered rule above is unchanged.
+    overall: MonthBudgetLine | None = None
     covered_spend: Decimal
     covered_limit: Decimal
     uncovered_spend: Decimal

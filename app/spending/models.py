@@ -252,9 +252,17 @@ class SpendingBudget(SQLModel, table=True):
             ["category_groups.id", "category_groups.workspace_id"],
             name="fk_spending_budgets_group_workspace",
         ),
+        # Both NULL is the overall monthly limit (spec-113 §4.2); both set is never valid.
         sa.CheckConstraint(
-            "(category_id IS NULL) != (category_group_id IS NULL)",
+            "NOT (category_id IS NOT NULL AND category_group_id IS NOT NULL)",
             name="ck_budget_scope",
+        ),
+        sa.Index(
+            "uq_spending_budgets_overall_start",
+            "workspace_id",
+            "start_month",
+            unique=True,
+            postgresql_where=sa.text("category_id IS NULL AND category_group_id IS NULL"),
         ),
     )
 

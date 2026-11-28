@@ -1031,8 +1031,11 @@ class BudgetRepository(BaseRepository[SpendingBudget]):
         conds = [SpendingBudget.workspace_id == workspace_id]
         if category_id is not None:
             conds.append(SpendingBudget.category_id == category_id)
-        else:
+        elif category_group_id is not None:
             conds.append(SpendingBudget.category_group_id == category_group_id)
+        else:  # the overall limit: only other overall rows compete with it
+            conds.append(SpendingBudget.category_id.is_(None))
+            conds.append(SpendingBudget.category_group_id.is_(None))
 
         overlap_conds = [
             or_(
@@ -1096,6 +1099,24 @@ class BudgetRepository(BaseRepository[SpendingBudget]):
             .limit(1)
         )
         return result.scalar_one_or_none() is not None
+
+    async def get_overall_for_month(
+        self, workspace_id: int, month_start: date
+    ) -> SpendingBudget | None:
+        """The overall monthly limit covering ``month_start`` (spec-113 §4.2), if there is one."""
+        result = await self.session.execute(
+            select(SpendingBudget).where(
+                SpendingBudget.workspace_id == workspace_id,
+                SpendingBudget.category_id.is_(None),
+                SpendingBudget.category_group_id.is_(None),
+                SpendingBudget.start_month <= month_start,
+                or_(
+                    SpendingBudget.end_month.is_(None),
+                    SpendingBudget.end_month >= month_start,
+                ),
+            )
+        )
+        return result.scalars().first()
 
     async def get_month_total(self, workspace_id: int, month_start: date) -> Decimal:
         query = select(func.sum(SpendingBudget.amount)).where(

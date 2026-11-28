@@ -2533,10 +2533,44 @@ class BudgetService:
                 line.category_group_name or line.category_name or "",
             )
         )
+
+        # The optional overall limit covers every expense, budgeted or not (spec-113 §4.2). It is
+        # its own line: not in ``lines``, ``covered_limit`` or ``breached_count``.
+        overall: MonthBudgetLine | None = None
+        overall_row = await self.budget_repo.get_overall_for_month(workspace_id, month_start)
+        if overall_row is not None:
+            limit = overall_row.amount
+            remaining = limit - total_spend
+            used_pct = float(total_spend / limit * 100) if limit > 0 else None
+            if used_pct is None or used_pct < 90.0:
+                overall_status = "on_track"
+            elif used_pct <= 100.0:
+                overall_status = "warning"
+            else:
+                overall_status = "exceeded"
+            overall = MonthBudgetLine(
+                kind="overall",
+                limit=limit,
+                spent=total_spend,
+                remaining=remaining,
+                used_pct=used_pct,
+                status=overall_status,  # type: ignore[arg-type]
+                daily_left=(max(Decimal("0"), remaining) / Decimal(days_remaining)).quantize(
+                    Decimal("0.01")
+                ),
+                projected_month_end=(
+                    (total_spend / Decimal(days_elapsed) * Decimal(days_in_month)).quantize(
+                        Decimal("0.01")
+                    )
+                    if days_elapsed > 0
+                    else total_spend
+                ),
+            )
         return MonthBudgetStatus(
             month=month_start.strftime("%Y-%m"),
             as_of=as_of,
             lines=lines,
+            overall=overall,
             covered_spend=covered_spend,
             covered_limit=covered_limit,
             uncovered_spend=total_spend - covered_spend,
