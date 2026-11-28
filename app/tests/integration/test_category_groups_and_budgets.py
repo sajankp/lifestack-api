@@ -7,10 +7,12 @@ budgets — the golden scenarios not already covered elsewhere:
   - Budget performance parallel category/group lists and totals
 """
 
-from datetime import date
+from datetime import UTC, date, datetime
 
 import pytest
 from httpx import AsyncClient
+
+import app.spending.service as spending_service
 
 
 async def _register_and_login(client: AsyncClient, username: str) -> dict:
@@ -343,3 +345,65 @@ async def test_budget_performance_returns_parallel_category_and_group_lists(clie
     assert data["group_totals"]["total_budgeted"] == "900.00"
     # Category and group totals are never combined into one figure.
     assert data["totals"]["total_budgeted"] != data["group_totals"]["total_budgeted"]
+
+
+# ---------------------------------------------------------------------------
+# Month budget status: the default must not cap spend at the UTC date
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_month_budget_status_counts_spend_dated_after_the_utc_today(
+    client: AsyncClient, monkeypatch
+):
+    """00:57 IST on 29 Nov is still 28 Nov in UTC; spend dated the 29th must still count.
+
+    A default cap at the UTC date dropped it: the budget line read 0 spent for an IST owner for
+    the first 5.5 hours of every day. The clock is frozen so the test does not depend on the hour
+    it runs.
+    """
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 28, 19, 27, tzinfo=tz or UTC)
+
+    monkeypatch.setattr(spending_service, "datetime", FrozenDatetime)
+
+    cookies = await _register_and_login(client, "utccap")
+    account_id = await _create_account(client, cookies)
+    group_id = await _create_group(client, cookies, "Household")
+    cat_id = await _create_category(client, cookies, "Groceries")
+    await client.patch(
+        f"/v1/spending/categories/{cat_id}",
+        json={"category_group_id": group_id},
+        cookies=cookies,
+    )
+    budget_resp = await client.post(
+        "/v1/spending/budgets",
+        json={"category_group_id": group_id, "amount": "1000.00", "start_month": "2026-11-01"},
+        cookies=cookies,
+    )
+    assert budget_resp.status_code == 201, budget_resp.text
+    tx_resp = await client.post(
+        "/v1/spending/transactions",
+        json={
+            "category_id": cat_id,
+            "account_id": account_id,
+            "amount": "300.00",
+            "type": "expense",
+            "occurred_at": "2026-11-29T00:00:00Z",
+        },
+        cookies=cookies,
+    )
+    assert tx_resp.status_code == 201, tx_resp.text
+
+    # No as_of: the default.
+    status_resp = await client.get(
+        "/v1/spending/budgets/month-status", params={"month": "2026-11-01"}, cookies=cookies
+    )
+    assert status_resp.status_code == 200, status_resp.text
+    body = status_resp.json()
+    group_line = next(line for line in body["lines"] if line["kind"] == "group")
+    assert group_line["spent"] == "300.00"
+    assert body["uncovered_spend"] == "0.00"
