@@ -186,6 +186,10 @@ class Settings(BaseSettings):
 
     # Weekly net-worth push (spec-115 §2.5). Saturday morning in India is Friday in UTC:
     # Fri 23:50 UTC = Sat 05:20 IST, after the 23:15 net-worth snapshot and 23:45 briefing.
+    # KPI guardrails were folded into Budget (spec-113 §4.2). The table and API stay for one
+    # release; the job stays off unless someone turns it back on.
+    KPI_GUARDRAILS_ENABLED: bool = False
+
     WEEKLY_WEALTH_PUSH_ENABLED: bool = True
     WEEKLY_WEALTH_PUSH_DOW_UTC: str = "fri"
     WEEKLY_WEALTH_PUSH_HOUR_UTC: int = 23

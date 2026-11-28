@@ -161,12 +161,13 @@ def _register_scheduled_jobs():
         hours=settings.BUDGET_GUARDRAILS_INTERVAL_HOURS,
         idempotent=True,
     )
-    register_interval_job(
-        kpi_guardrails_job,
-        job_id="kpi_guardrails",
-        hours=settings.BUDGET_GUARDRAILS_INTERVAL_HOURS,
-        idempotent=True,
-    )
+    if settings.KPI_GUARDRAILS_ENABLED:
+        register_interval_job(
+            kpi_guardrails_job,
+            job_id="kpi_guardrails",
+            hours=settings.BUDGET_GUARDRAILS_INTERVAL_HOURS,
+            idempotent=True,
+        )
     # spec-089: deterministic IST-morning window (03:00-05:30 IST =
     # 21:30-00:00 UTC), fixed (no jitter), ordered by real data
     # dependencies -- not the calendar order above. Jitter was removed
