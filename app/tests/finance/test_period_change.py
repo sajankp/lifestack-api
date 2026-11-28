@@ -131,7 +131,7 @@ async def _transfer(session, ws, user_id, src, dst, gross, received, day: date):
     await session.flush()
 
 
-async def _seed_week(ctx: dict, *, end_holdings="6000.00", extra=None):
+async def _seed_week(ctx: dict, *, end_holdings="6000.00", seed_more=None):
     """Start: NW 10,000 (invested 4,000). End: NW 11,100.
 
     During the week: +1,000 income, -400 expense (saved 600) and a 500 SIP transfer into the
@@ -148,8 +148,8 @@ async def _seed_week(ctx: dict, *, end_holdings="6000.00", extra=None):
         await _transaction(session, ws, user_id, bank, "income", "1000.00", date(2026, 11, 24))
         await _transaction(session, ws, user_id, bank, "expense", "400.00", date(2026, 11, 25))
         await _transfer(session, ws, user_id, bank, broker, "500.00", "500.00", date(2026, 11, 26))
-        if extra:
-            await extra(session, ws, user_id, bank, broker)
+        if seed_more:
+            await seed_more(session, ws, user_id, bank, broker)
         await session.commit()
 
 
@@ -191,7 +191,7 @@ async def test_withdrawal_from_brokerage_reduces_new_money_and_internal_moves_ar
 ):
     ctx = await _register(client, "pc_withdraw")
 
-    async def extra(session, ws, user_id, bank, broker):
+    async def add_rows(session, ws, user_id, bank, broker):
         other_bank = await _account(session, ws, "Savings", AccountType.bank)
         other_broker = await _account(session, ws, "Broker 2", AccountType.brokerage)
         # brokerage -> bank, gross 200 leaves the brokerage
@@ -204,7 +204,7 @@ async def test_withdrawal_from_brokerage_reduces_new_money_and_internal_moves_ar
             session, ws, user_id, broker, other_broker, "75.00", "75.00", date(2026, 11, 27)
         )
 
-    await _seed_week(ctx, extra=extra)
+    await _seed_week(ctx, seed_more=add_rows)
 
     async with postgres.async_session_maker() as session:
         result = await _service(session).get_change(ctx["workspace_id"], START, END)
@@ -217,12 +217,12 @@ async def test_withdrawal_from_brokerage_reduces_new_money_and_internal_moves_ar
 async def test_transfers_outside_the_period_are_ignored(client: AsyncClient):
     ctx = await _register(client, "pc_window")
 
-    async def extra(session, ws, user_id, bank, broker):
+    async def add_rows(session, ws, user_id, bank, broker):
         # on the start date itself (the window is (start, end]) and after the end
         await _transfer(session, ws, user_id, bank, broker, "900.00", "900.00", START)
         await _transfer(session, ws, user_id, bank, broker, "800.00", "800.00", date(2026, 11, 29))
 
-    await _seed_week(ctx, extra=extra)
+    await _seed_week(ctx, seed_more=add_rows)
 
     async with postgres.async_session_maker() as session:
         result = await _service(session).get_change(ctx["workspace_id"], START, END)
