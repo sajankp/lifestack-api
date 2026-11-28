@@ -2448,11 +2448,16 @@ class BudgetService:
         budget. *Covered limit* is the sum of group budgets plus category budgets whose group has
         no group budget, so a category budget inside a budgeted group is a sub-limit and is not
         added twice. Spend elsewhere is reported as ``uncovered_spend`` and never inflates
-        ``used_pct``. ``as_of`` (default today) caps spend at that day for month-to-date views.
+        ``used_pct``. ``as_of`` caps spend at that day for month-to-date views; omitted, spend is uncapped and the day
+        count uses today (UTC).
         """
         month_start = month.replace(day=1)
         days_in_month = calendar.monthrange(month_start.year, month_start.month)[1]
         month_end = date(month_start.year, month_start.month, days_in_month)
+        # Spend is capped only when the caller names a day. The default leaves it uncapped so a
+        # transaction dated "today" in the owner's zone is not dropped when UTC is still yesterday;
+        # the day count below still needs a "today", so it falls back to the UTC date.
+        spend_cap = as_of
         as_of = as_of or datetime.now(UTC).date()
         if as_of < month_start:
             days_elapsed = 0
@@ -2463,7 +2468,7 @@ class BudgetService:
         days_remaining = max(1, days_in_month - days_elapsed + 1)
 
         perf = await self.get_budget_performance(
-            workspace_id, month_start, month_start, as_of=as_of
+            workspace_id, month_start, month_start, as_of=spend_cap
         )
         cats, _ = await self.category_repo.get_all(workspace_id, limit=10000)
         group_id_by_public: dict[uuid.UUID, int] = {}
