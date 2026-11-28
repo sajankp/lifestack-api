@@ -1,5 +1,5 @@
 import uuid
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, status
@@ -63,6 +63,9 @@ from app.spending.schemas import (
     TransactionSummaryResponse,
     TransactionUpdate,
     UpcomingPreviewResponse,
+)
+from app.spending.schemas import (
+    MonthBudgetStatus as MonthBudgetStatusSchema,
 )
 from app.spending.service import (
     BudgetService,
@@ -526,6 +529,30 @@ async def get_spend_pacing(
         workspace_id=workspace_id,
         target_month=target_date,
     )
+
+
+@router.get("/budgets/month-status", response_model=MonthBudgetStatusSchema)
+async def get_month_budget_status(
+    budget_service: Annotated[BudgetService, Depends(get_spending_budget_service)],
+    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
+    _user: Annotated[dict, Depends(get_current_user)],
+    month: str | None = Query(
+        None, description="Target month in YYYY-MM format (default: current month)"
+    ),
+):
+    target_date: date
+    if month:
+        try:
+            if len(month) == 7:
+                target_date = datetime.strptime(month, "%Y-%m").date().replace(day=1)
+            else:
+                target_date = date.fromisoformat(month).replace(day=1)
+        except ValueError as exc:
+            raise ValidationError(detail="month must be in YYYY-MM format") from exc
+    else:
+        target_date = datetime.now(UTC).date().replace(day=1)
+
+    return await budget_service.get_month_budget_status(workspace_id, target_date)
 
 
 @router.post(
