@@ -6,6 +6,7 @@ import pytest
 
 from app.application.workflows import DashboardSummaryWorkflow
 from app.dashboard.schemas import DashboardSummary
+from app.tests.dashboard.test_briefing_workflow import _budget_line, _budget_status
 
 
 @pytest.fixture
@@ -75,6 +76,7 @@ async def test_get_summary_success(
     budget3 = MagicMock(category_id=103, amount=Decimal("100.00"))
 
     mock_budget_service.list_budgets.return_value = ([budget1, budget2, budget3], 3)
+    mock_budget_service.get_month_budget_status.return_value = _budget_status()
 
     # 3. Setup Investing mock returns
     mock_investing_summary = MagicMock(
@@ -144,6 +146,7 @@ async def test_get_summary_graceful_failures(
     mock_todo_service.get_summary_counts.side_effect = RuntimeError("Todo Service Failed")
     mock_transaction_service.get_category_totals.return_value = {}
     mock_budget_service.list_budgets.return_value = ([], 0)
+    mock_budget_service.get_month_budget_status.return_value = _budget_status()
     mock_investing_service.summary.return_value = MagicMock(
         portfolio_value=Decimal("1.0"),
         invested_value=Decimal("1.0"),
@@ -186,3 +189,30 @@ async def test_get_summary_graceful_failures(
     assert summary.todos.status == "available"
     assert summary.spending.status == "available"
     assert summary.investing.status == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_spotlight_includes_category_budgets_and_the_uncovered_note(
+    service, mock_transaction_service, mock_budget_service, mock_investing_service
+):
+    """spec-115: the card said "No group budgets set" while a category budget existed."""
+    mock_transaction_service.get_category_totals.return_value = {}
+    mock_budget_service.list_budgets.return_value = ([], 0)
+    entertainment = _budget_line(name="Entertainment", used_pct=48.3, limit="120", kind="category")
+    food = _budget_line(name="Food", used_pct=95.0, limit="300", kind="group")
+    gym = _budget_line(name="Gym", used_pct=10.0, limit="80", kind="category")
+    status = _budget_status(entertainment, food, gym)
+    status.uncovered_spend = Decimal("692.05")
+    mock_budget_service.get_month_budget_status.return_value = status
+
+    summary = await service.get_summary(1)
+
+    spotlight = summary.spending.budget_spotlight
+    assert [item.category_group_name or item.category_name for item in spotlight] == [
+        "Food",
+        "Entertainment",
+    ]  # top two by used %
+    assert spotlight[0].category_id is None and spotlight[0].category_group_id is not None
+    assert spotlight[1].category_group_id is None and spotlight[1].category_id is not None
+    assert summary.spending.budgets_tracked == 3
+    assert summary.spending.uncovered_spend == Decimal("692.05")

@@ -7,6 +7,40 @@ import pytest
 
 from app.application.workflows import MorningBriefingWorkflow
 from app.dashboard.schemas import BriefingResponse
+from app.spending.schemas import MonthBudgetLine, MonthBudgetStatus
+
+
+def _budget_line(*, name, used_pct, limit="100", kind="group"):
+    limit_d = Decimal(limit)
+    spent = limit_d * Decimal(str(used_pct)) / Decimal(100)
+    return MonthBudgetLine(
+        kind=kind,
+        category_id=uuid.uuid4() if kind == "category" else None,
+        category_name=name if kind == "category" else None,
+        category_group_id=uuid.uuid4() if kind == "group" else None,
+        category_group_name=name if kind == "group" else None,
+        limit=limit_d,
+        spent=spent,
+        remaining=limit_d - spent,
+        used_pct=used_pct,
+        status="exceeded" if used_pct > 100 else "warning" if used_pct >= 90 else "on_track",
+        daily_left=Decimal("0"),
+        projected_month_end=spent,
+    )
+
+
+def _budget_status(*lines):
+    return MonthBudgetStatus(
+        month="2026-11",
+        as_of=datetime.now(UTC).date(),
+        lines=list(lines),
+        covered_spend=Decimal("0"),
+        covered_limit=Decimal("0"),
+        uncovered_spend=Decimal("0"),
+        used_pct=None,
+        breached_count=0,
+        total_spend=Decimal("0"),
+    )
 
 
 def _make_todo(*, title="Overdue thing", due_date=None):
@@ -30,7 +64,7 @@ def mock_todo_service():
 @pytest.fixture
 def mock_budget_service():
     svc = AsyncMock()
-    svc.get_budget_performance.return_value = MagicMock(groups=[])
+    svc.get_month_budget_status.return_value = _budget_status()
     return svc
 
 
@@ -147,32 +181,11 @@ async def test_due_today_todos_line_is_warning(workflow, mock_todo_service):
 
 @pytest.mark.asyncio
 async def test_budget_guardrail_thresholds(workflow, mock_budget_service):
-    warning_group = MagicMock(
-        category_group_id=uuid.uuid4(),
-        category_group_name="Groceries",
-        budget_amount=Decimal("500"),
-        utilization_pct=90.0,
-    )
-    critical_group = MagicMock(
-        category_group_id=uuid.uuid4(),
-        category_group_name="Dining",
-        budget_amount=Decimal("200"),
-        utilization_pct=120.0,
-    )
-    below_threshold_group = MagicMock(
-        category_group_id=uuid.uuid4(),
-        category_group_name="Utilities",
-        budget_amount=Decimal("100"),
-        utilization_pct=50.0,
-    )
-    no_budget_group = MagicMock(
-        category_group_id=uuid.uuid4(),
-        category_group_name="Misc",
-        budget_amount=None,
-        utilization_pct=999.0,
-    )
-    mock_budget_service.get_budget_performance.return_value = MagicMock(
-        groups=[warning_group, critical_group, below_threshold_group, no_budget_group]
+    mock_budget_service.get_month_budget_status.return_value = _budget_status(
+        _budget_line(name="Groceries", used_pct=90.0, limit="500"),
+        _budget_line(name="Dining", used_pct=120.0, limit="200"),
+        _budget_line(name="Utilities", used_pct=50.0),
+        _budget_line(name="Misc", used_pct=999.0, limit="0"),
     )
 
     result = await workflow.get_briefing(workspace_id=1, user_id=1)
@@ -182,6 +195,27 @@ async def test_budget_guardrail_thresholds(workflow, mock_budget_service):
     assert "Dining" in texts_by_severity["critical"]
     assert not any("Utilities" in line.text for line in result.lines)
     assert not any("Misc" in line.text for line in result.lines)
+
+
+@pytest.mark.asyncio
+async def test_category_only_budget_reaches_the_briefing_at_the_warning_pct(
+    workflow, mock_budget_service
+):
+    """spec-115: a category budget (no group budget) used to be invisible to the briefing."""
+    category_line = _budget_line(name="Entertainment", used_pct=88.0, limit="120", kind="category")
+    mock_budget_service.get_month_budget_status.return_value = _budget_status(
+        category_line,
+        _budget_line(name="Gym", used_pct=40.0, limit="80", kind="category"),
+    )
+
+    result = await workflow.get_briefing(workspace_id=1, user_id=1)
+
+    budget_lines = [line for line in result.lines if "budget at" in line.text]
+    assert len(budget_lines) == 1
+    assert budget_lines[0].text.startswith("Entertainment budget at 88%")
+    assert budget_lines[0].source.entity_type == "budget_category"
+    assert budget_lines[0].source.entity_public_id == str(category_line.category_id)
+    assert budget_lines[0].severity == "warning"
 
 
 @pytest.mark.asyncio
@@ -319,15 +353,8 @@ async def test_ordering_severity_then_domain(
     # breach (domain 2) even though both are severity="critical".
     mock_todo_service.get_summary_counts.return_value = (1, 1)
     mock_todo_service.get_overdue_items.return_value = [_make_todo()]
-    mock_budget_service.get_budget_performance.return_value = MagicMock(
-        groups=[
-            MagicMock(
-                category_group_id=uuid.uuid4(),
-                category_group_name="Dining",
-                budget_amount=Decimal("100"),
-                utilization_pct=150.0,
-            )
-        ]
+    mock_budget_service.get_month_budget_status.return_value = _budget_status(
+        _budget_line(name="Dining", used_pct=150.0)
     )
     mock_import_repo.list_pending_review.return_value = ([], 2)
 

@@ -202,31 +202,27 @@ class DashboardSummaryWorkflow:
                 })
             top_overspent_categories.sort(key=lambda item: item["overspend"], reverse=True)
 
-            perf = await self.budget_service.get_budget_performance(
-                workspace_id, start_of_month.date(), start_of_month.date()
+            budget_status = await self.budget_service.get_month_budget_status(
+                workspace_id, start_of_month.date()
             )
 
-            _, last_day = calendar.monthrange(now.year, now.month)
-            days_remaining = max(1, last_day - now.day + 1)
-
+            # Category and group budgets alike, most-used first (spec-115 §2.1).
             spotlight_items = []
-            for item in perf.groups:
-                if item.budget_amount is None or item.budget_amount == Decimal("0"):
+            for line in budget_status.lines:
+                if line.limit == Decimal("0"):
                     continue
-
-                remaining = item.remaining or Decimal("0")
-                daily_amount_left = max(Decimal("0"), remaining / Decimal(str(days_remaining)))
-
                 spotlight_items.append(
                     BudgetSpotlightItem(
-                        category_group_id=item.category_group_id,
-                        category_group_name=item.category_group_name,
-                        budget_amount=item.budget_amount,
-                        actual_amount=item.actual_amount,
-                        utilization_pct=item.utilization_pct or 0.0,
-                        remaining=remaining,
-                        status=item.status,
-                        daily_amount_left=daily_amount_left,
+                        category_group_id=line.category_group_id,
+                        category_group_name=line.category_group_name,
+                        category_id=line.category_id,
+                        category_name=line.category_name,
+                        budget_amount=line.limit,
+                        actual_amount=line.spent,
+                        utilization_pct=line.used_pct or 0.0,
+                        remaining=line.remaining,
+                        status=line.status,
+                        daily_amount_left=line.daily_left,
                     )
                 )
 
@@ -236,6 +232,8 @@ class DashboardSummaryWorkflow:
                 status="available",
                 month_spent=month_spent,
                 budget_spotlight=spotlight_items[:2],
+                budgets_tracked=len(budget_status.lines),
+                uncovered_spend=budget_status.uncovered_spend,
                 top_overspent_categories=top_overspent_categories[:5],
             )
         except Exception:
@@ -502,34 +500,34 @@ class MorningBriefingWorkflow:
 
     async def _budget_guardrail_lines(self, workspace_id: int, now: datetime) -> list[BriefingLine]:
         today = now.date()
-        month_start = today.replace(day=1)
-        perf = await self.budget_service.get_budget_performance(
-            workspace_id, month_start, month_start
+        status = await self.budget_service.get_month_budget_status(
+            workspace_id, today.replace(day=1), as_of=today
         )
         _, days_in_month = calendar.monthrange(today.year, today.month)
         days_remaining = max(1, days_in_month - today.day + 1)
 
         lines: list[BriefingLine] = []
-        for item in perf.groups:
-            if item.budget_amount is None or item.budget_amount == Decimal("0"):
+        for item in status.lines:
+            if item.limit == Decimal("0"):
                 continue
-            utilization_pct = item.utilization_pct or 0.0
+            utilization_pct = item.used_pct or 0.0
             if utilization_pct < _BRIEFING_BUDGET_WARNING_PCT:
                 continue
             severity = "critical" if utilization_pct >= _BRIEFING_BUDGET_CRITICAL_PCT else "warning"
             day_word = "day" if days_remaining == 1 else "days"
+            is_group = item.kind == "group"
+            entity_id = item.category_group_id if is_group else item.category_id
             lines.append(
                 BriefingLine(
                     severity=severity,
+                    actionable=True,
                     text=(
-                        f"{item.category_group_name} budget at {utilization_pct:.0f}% "
-                        f"with {days_remaining} {day_word} left"
+                        f"{item.category_group_name if is_group else item.category_name} "
+                        f"budget at {utilization_pct:.0f}% with {days_remaining} {day_word} left"
                     ),
                     source=BriefingSource(
-                        entity_type="budget_group",
-                        entity_public_id=str(item.category_group_id)
-                        if item.category_group_id
-                        else None,
+                        entity_type="budget_group" if is_group else "budget_category",
+                        entity_public_id=str(entity_id) if entity_id else None,
                         route="/spending?tab=budgets",
                     ),
                 )

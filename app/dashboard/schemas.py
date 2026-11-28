@@ -19,6 +19,9 @@ class SpendingSummary(BaseModel):
     status: str = "available"
     month_spent: Decimal = Decimal("0")
     budget_spotlight: list[BudgetSpotlightItem] = []
+    # spec-115: how many budget lines exist, and spend no budget covers.
+    budgets_tracked: int = 0
+    uncovered_spend: Decimal = Decimal("0")
     top_overspent_categories: list[dict] = []
 
 
@@ -59,6 +62,8 @@ class BriefingSource(BaseModel):
 class BriefingLine(BaseModel):
     severity: Literal["critical", "warning", "info"]
     text: str
+    # True when the owner can act on it (spec-115 §2.2); info lines are shown but never push.
+    actionable: bool = False
     source: BriefingSource
 
 
