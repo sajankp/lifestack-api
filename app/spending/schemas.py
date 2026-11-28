@@ -607,6 +607,9 @@ class SpendPacingResponse(BaseModel):
     discretionary_burn_rate: Decimal = Decimal("0.00")
     total_budget: Decimal | None = None
     budget_consumed_pct: float | None = None
+    covered_spend: Decimal = Decimal("0.00")
+    uncovered_spend: Decimal = Decimal("0.00")
+    breached_count: int = 0
     target_pace_pct: float
     pacing_delta_pct: float | None = None
     status: Literal["under_budget", "on_track", "over_pacing", "no_budget"]

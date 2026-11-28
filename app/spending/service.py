@@ -2637,23 +2637,14 @@ class BudgetService:
             Decimal("0.01")
         )
 
-        # 2. Total active category budgets for month
-        budget_stmt = select(func.coalesce(func.sum(SpendingBudget.amount), 0)).where(
-            SpendingBudget.workspace_id == workspace_id,
-            SpendingBudget.start_month <= month_date,
-            or_(
-                SpendingBudget.end_month.is_(None),
-                SpendingBudget.end_month >= month_date,
-            ),
-        )
-        raw_budget = Decimal(
-            str((await self.budget_repo.session.execute(budget_stmt)).scalar_one())
-        )
-        total_budget = raw_budget if raw_budget > 0 else None
+        # 2. Covered budget (spec-115): spend in categories without a budget never inflates
+        # the used %, and a category budget inside a budgeted group is not counted twice.
+        budget_status = await self.get_month_budget_status(workspace_id, month_date, as_of=today)
+        total_budget = budget_status.covered_limit if budget_status.covered_limit > 0 else None
 
         target_pace_pct = month_progress_pct
-        if total_budget is not None:
-            budget_consumed_pct = round(float((actual_spend / total_budget) * 100), 2)
+        if total_budget is not None and budget_status.used_pct is not None:
+            budget_consumed_pct = round(budget_status.used_pct, 2)
             pacing_delta_pct = round(budget_consumed_pct - target_pace_pct, 2)
             if pacing_delta_pct <= -5.0:
                 status = "under_budget"
@@ -2803,6 +2794,9 @@ class BudgetService:
             discretionary_burn_rate=discretionary_burn_rate,
             total_budget=total_budget,
             budget_consumed_pct=budget_consumed_pct,
+            covered_spend=budget_status.covered_spend,
+            uncovered_spend=budget_status.uncovered_spend,
+            breached_count=budget_status.breached_count,
             target_pace_pct=target_pace_pct,
             pacing_delta_pct=pacing_delta_pct,
             status=status,
