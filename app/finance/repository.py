@@ -1,11 +1,13 @@
 from collections.abc import Sequence
-from datetime import UTC, date, datetime
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import case, delete, func, or_, select, true
+from sqlalchemy import and_, case, delete, func, or_, select, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.core.pagination import DEFAULT_LIMIT
 from app.core.repository import BaseRepository
@@ -1054,6 +1056,21 @@ class NetWorthSnapshotRepository:
         res = await self.session.execute(stmt)
         return res.scalars().all()
 
+    async def get_latest_on_or_before(
+        self, workspace_id: int, on_or_before: date
+    ) -> NetWorthSnapshot | None:
+        """The most recent snapshot dated on or before ``on_or_before`` (None if there is none)."""
+        stmt = (
+            select(NetWorthSnapshot)
+            .where(
+                NetWorthSnapshot.workspace_id == workspace_id,
+                NetWorthSnapshot.snapshot_date <= on_or_before,
+            )
+            .order_by(NetWorthSnapshot.snapshot_date.desc())
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
     async def get_for_date(self, workspace_id: int, snapshot_date: date) -> NetWorthSnapshot | None:
         stmt = select(NetWorthSnapshot).where(
             NetWorthSnapshot.workspace_id == workspace_id,
@@ -1124,3 +1141,115 @@ class NetWorthSnapshotRepository:
     async def delete_user_point(self, row: NetWorthSnapshot) -> None:
         await self.session.delete(row)
         await self.session.flush()
+
+
+@dataclass(frozen=True)
+class BrokerageBoundaryTransfer:
+    """A transfer across the brokerage boundary: ``direction`` is ``in`` (non-brokerage ->
+    brokerage, ``amount`` is the received amount) or ``out`` (brokerage -> non-brokerage,
+    ``amount`` is the gross amount). Amounts are in ``currency``."""
+
+    direction: str
+    amount: Decimal
+    currency: str
+    occurred_at: datetime
+
+
+class PeriodChangeRepository:
+    """Read-only aggregates behind PeriodChangeService (spec-115 §2.4): one transactions
+    aggregate and one transfers query, no investing analytics."""
+
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    @staticmethod
+    def _window(after: date, through: date) -> tuple[datetime, datetime]:
+        """``(after, through]`` as UTC datetimes: from the start of the day after ``after``
+        up to the end of ``through``."""
+        lower = datetime.combine(after + timedelta(days=1), time.min, tzinfo=UTC)
+        upper = datetime.combine(through + timedelta(days=1), time.min, tzinfo=UTC)
+        return lower, upper
+
+    async def cashflow_totals(
+        self, workspace_id: int, after: date, through: date
+    ) -> list[tuple[str, str | None, Decimal]]:
+        """``(type, account_currency_or_None, total)`` for income and expense in the window."""
+        lower, upper = self._window(after, through)
+        stmt = (
+            select(
+                SpendingTransaction.type,
+                Account.default_currency_code,
+                func.coalesce(func.sum(SpendingTransaction.amount), 0),
+            )
+            .select_from(SpendingTransaction)
+            .outerjoin(
+                Account,
+                and_(
+                    Account.id == SpendingTransaction.account_id,
+                    Account.workspace_id == SpendingTransaction.workspace_id,
+                ),
+            )
+            .where(
+                SpendingTransaction.workspace_id == workspace_id,
+                SpendingTransaction.type.in_(("income", "expense")),
+                SpendingTransaction.occurred_at >= lower,
+                SpendingTransaction.occurred_at < upper,
+            )
+            .group_by(SpendingTransaction.type, Account.default_currency_code)
+        )
+        return [
+            (str(kind), currency, Decimal(str(total)))
+            for kind, currency, total in (await self.session.execute(stmt)).all()
+        ]
+
+    async def brokerage_boundary_transfers(
+        self, workspace_id: int, after: date, through: date
+    ) -> list[BrokerageBoundaryTransfer]:
+        lower, upper = self._window(after, through)
+        from_account = aliased(Account)
+        to_account = aliased(Account)
+        stmt = (
+            select(CapitalTransfer, from_account.account_type, to_account.account_type)
+            .join(
+                from_account,
+                and_(
+                    from_account.id == CapitalTransfer.from_account_id,
+                    from_account.workspace_id == CapitalTransfer.workspace_id,
+                ),
+            )
+            .join(
+                to_account,
+                and_(
+                    to_account.id == CapitalTransfer.to_account_id,
+                    to_account.workspace_id == CapitalTransfer.workspace_id,
+                ),
+            )
+            .where(
+                CapitalTransfer.workspace_id == workspace_id,
+                CapitalTransfer.occurred_at >= lower,
+                CapitalTransfer.occurred_at < upper,
+            )
+        )
+        result: list[BrokerageBoundaryTransfer] = []
+        for transfer, from_type, to_type in (await self.session.execute(stmt)).all():
+            from_is_broker = str(from_type) == "brokerage"
+            to_is_broker = str(to_type) == "brokerage"
+            if to_is_broker and not from_is_broker:
+                result.append(
+                    BrokerageBoundaryTransfer(
+                        "in",
+                        Decimal(str(transfer.net_amount_received)),
+                        transfer.to_currency_code,
+                        transfer.occurred_at,
+                    )
+                )
+            elif from_is_broker and not to_is_broker:
+                result.append(
+                    BrokerageBoundaryTransfer(
+                        "out",
+                        Decimal(str(transfer.gross_amount)),
+                        transfer.from_currency_code,
+                        transfer.occurred_at,
+                    )
+                )
+        return result

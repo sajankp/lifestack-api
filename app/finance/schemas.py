@@ -539,3 +539,41 @@ class ListMissingFxRatesResponse(BaseModel):
     currency: str
     missing: list[date]
     missing_count: int
+
+
+class PeriodChangeNetWorth(BaseModel):
+    start: Decimal | None = None
+    end: Decimal | None = None
+    change: Decimal | None = None
+    saved: Decimal | None = None
+    markets_and_other: Decimal | None = None
+
+    model_config = ConfigDict(json_encoders={Decimal: str})
+
+
+class PeriodChangeInvestments(BaseModel):
+    start: Decimal | None = None
+    end: Decimal | None = None
+    change: Decimal | None = None
+    new_money: Decimal | None = None
+    growth: Decimal | None = None
+
+    model_config = ConfigDict(json_encoders={Decimal: str})
+
+
+class PeriodChangeResponse(BaseModel):
+    """Net worth and investments change over a period, with new money split out (spec-115 §2.4).
+
+    ``status`` is ``complete`` (every split present), ``partial`` (totals only; the split fields
+    that could not be computed correctly are null) or ``unavailable`` (no usable snapshots).
+    Money values are decimal strings.
+    """
+
+    status: Literal["complete", "partial", "unavailable"]
+    start_date: date
+    end_date: date
+    currency: str | None = None
+    net_worth: PeriodChangeNetWorth
+    investments: PeriodChangeInvestments
+
+    model_config = ConfigDict(json_encoders={Decimal: str})

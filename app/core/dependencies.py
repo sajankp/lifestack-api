@@ -22,6 +22,7 @@ from app.exports.repository import ExportRepository
 from app.exports.service import ExportService
 from app.finance.activity_service import ActivityFeedService
 from app.finance.lrs_service import LrsService
+from app.finance.period_change import PeriodChangeService
 from app.finance.repository import (
     AccountRepository,
     CapitalTransferRepository,
@@ -29,6 +30,7 @@ from app.finance.repository import (
     FinanceSettingRepository,
     FxRateRepository,
     NetWorthSnapshotRepository,
+    PeriodChangeRepository,
 )
 from app.finance.service import (
     AccountService,
@@ -721,6 +723,16 @@ async def get_finance_net_worth_snapshot_repo(
     session: AsyncSession = Depends(get_db_session),
 ) -> NetWorthSnapshotRepository:
     return NetWorthSnapshotRepository(session)
+
+
+async def get_finance_period_change_service(
+    session: AsyncSession = Depends(get_db_session),
+) -> PeriodChangeService:
+    return PeriodChangeService(
+        NetWorthSnapshotRepository(session),
+        PeriodChangeRepository(session),
+        FxRateRepository(session),
+    )
 
 
 async def get_investing_return_metrics_service(
