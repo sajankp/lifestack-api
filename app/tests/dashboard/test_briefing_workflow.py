@@ -641,3 +641,149 @@ async def test_weight_line_omitted_with_fewer_than_two_entries(
     result = await wf.get_briefing(workspace_id=1, user_id=1)
 
     assert not any("weight" in line.text for line in result.lines)
+
+
+# ---------------------------------------------------------------------------
+# spec-115 §2.2: act-on lines vs nice-to-know lines
+# ---------------------------------------------------------------------------
+
+
+def _by_route(result, route):
+    return [line for line in result.lines if line.source.route == route]
+
+
+@pytest.mark.asyncio
+async def test_actionable_domains_are_flagged(
+    workflow,
+    mock_todo_service,
+    mock_budget_service,
+    mock_recurring_transaction_service,
+    mock_import_repo,
+):
+    today = datetime.now(UTC).date()
+    mock_todo_service.get_summary_counts.return_value = (1, 1)
+    mock_todo_service.get_overdue_items.return_value = [_make_todo()]
+    mock_todo_service.get_next_due_items.return_value = [
+        _make_todo(title="Due now", due_date=datetime.now(UTC).replace(hour=18, minute=0))
+    ]
+    mock_todo_service.get_recurring_rules_due_between.return_value = [
+        MagicMock(public_id=uuid.uuid4(), title="Water plants", next_due_date=today)
+    ]
+    mock_budget_service.get_month_budget_status.return_value = _budget_status(
+        _budget_line(name="Dining", used_pct=95.0)
+    )
+    mock_recurring_transaction_service.get_due_between.return_value = [
+        (
+            MagicMock(
+                public_id=uuid.uuid4(),
+                type="expense",
+                description="Rent",
+                amount=Decimal("10"),
+                next_due_date=today,
+            ),
+            "Housing",
+        )
+    ]
+    mock_import_repo.list_pending_review.return_value = ([], 2)
+
+    result = await workflow.get_briefing(workspace_id=1, user_id=1)
+
+    assert len(result.lines) == 6  # overdue, due today, budget, rent, recurring todo, import
+    assert all(line.actionable for line in result.lines)
+    assert result.all_clear is False
+
+
+@pytest.mark.asyncio
+async def test_info_domains_are_not_actionable_and_do_not_break_all_clear(
+    workflow, mock_investing_service, mock_weekly_summary_repo, mock_notification_service
+):
+    mock_investing_service.summary.return_value = MagicMock(
+        daily_change=Decimal("50.00"), daily_change_pct=Decimal("0.10"), valuation_status="current"
+    )
+    mock_weekly_summary_repo.latest.return_value = MagicMock(
+        read_at=None,
+        generated_at=datetime.now(UTC),
+        week_start=datetime.now(UTC).date(),
+        public_id=uuid.uuid4(),
+    )
+    mock_notification_service.list_recent_unread.return_value = [
+        MagicMock(severity="info", title="Budget pace", entity_type=None, entity_public_id=None)
+    ]
+
+    result = await workflow.get_briefing(workspace_id=1, user_id=1)
+
+    assert len(result.lines) == 3  # still returned for the Today page
+    assert not any(line.actionable for line in result.lines)
+    assert result.all_clear is True
+
+
+@pytest.mark.asyncio
+async def test_doses_are_actionable_but_the_weight_line_is_not(
+    mock_todo_service,
+    mock_budget_service,
+    mock_investing_service,
+    mock_recurring_transaction_service,
+    mock_notification_service,
+    mock_import_repo,
+    mock_weekly_summary_repo,
+    mock_finance_setting_repo,
+    mock_health_service,
+):
+    now = datetime.now(UTC)
+    mock_health_service.get_schedule.side_effect = [[_make_dose_slot(status="pending")], []]
+    mock_health_service.get_weight_trend.return_value = _make_weight_trend(
+        entries=[
+            MagicMock(measured_at=now - timedelta(days=1)),
+            MagicMock(measured_at=now - timedelta(days=2)),
+        ],
+        delta_7d_kg=-0.4,
+    )
+    wf = _workflow_with_health(
+        mock_todo_service,
+        mock_budget_service,
+        mock_investing_service,
+        mock_recurring_transaction_service,
+        mock_notification_service,
+        mock_import_repo,
+        mock_weekly_summary_repo,
+        mock_finance_setting_repo,
+        mock_health_service,
+    )
+
+    result = await wf.get_briefing(workspace_id=1, user_id=1)
+
+    dose = next(line for line in result.lines if "dose" in line.text)
+    weight = next(line for line in result.lines if "weight" in line.text)
+    assert dose.actionable is True
+    assert weight.actionable is False
+
+
+@pytest.mark.asyncio
+async def test_overflow_note_is_actionable_only_when_it_hides_an_actionable_line(
+    workflow, mock_notification_service, mock_recurring_transaction_service
+):
+    mock_notification_service.list_recent_unread.return_value = [
+        MagicMock(severity="warning", title=f"Insight {i}", entity_type=None, entity_public_id=None)
+        for i in range(12)
+    ]
+    mock_recurring_transaction_service.get_due_between.return_value = [
+        (
+            MagicMock(
+                public_id=uuid.uuid4(),
+                type="expense",
+                description="Rent",
+                amount=Decimal("10"),
+                next_due_date=datetime.now(UTC).date(),
+            ),
+            "Housing",
+        )
+    ]
+
+    result = await workflow.get_briefing(workspace_id=1, user_id=1)
+
+    overflow = result.lines[-1]
+    assert overflow.text.startswith("...and")
+    # the info-severity Rent line (actionable) sorted behind the warnings and was cut
+    assert not any("Rent" in line.text for line in result.lines)
+    assert overflow.actionable is True
+    assert result.all_clear is False

@@ -382,10 +382,14 @@ class MorningBriefingWorkflow:
 
         if len(lines) > _BRIEFING_MAX_LINES:
             overflow_count = len(lines) - (_BRIEFING_MAX_LINES - 1)
+            hidden_actionable = any(line.actionable for line in lines[_BRIEFING_MAX_LINES - 1 :])
             lines = lines[: _BRIEFING_MAX_LINES - 1]
             lines.append(
                 BriefingLine(
                     severity="info",
+                    # The note stands in for what it hides: it must not turn a day with an
+                    # actionable item into "all clear".
+                    actionable=hidden_actionable,
                     text=f"...and {overflow_count} more item{'s' if overflow_count != 1 else ''}",
                     source=BriefingSource(route="/notifications"),
                 )
@@ -401,7 +405,7 @@ class MorningBriefingWorkflow:
 
         return BriefingResponse(
             generated_at=now,
-            all_clear=len(lines) == 0,
+            all_clear=not any(line.actionable for line in lines),
             reporting_currency=reporting_currency,
             lines=lines,
         )
@@ -421,6 +425,7 @@ class MorningBriefingWorkflow:
         return [
             BriefingLine(
                 severity="critical",
+                actionable=True,
                 text=text,
                 source=BriefingSource(
                     entity_type="todo",
@@ -441,6 +446,7 @@ class MorningBriefingWorkflow:
         return [
             BriefingLine(
                 severity="warning",
+                actionable=True,
                 text=f'{len(due_today)} task{plural} due today — next: "{top.title}"',
                 source=BriefingSource(
                     entity_type="todo", entity_public_id=str(top.public_id), route="/todo"
@@ -479,6 +485,7 @@ class MorningBriefingWorkflow:
             lines.append(
                 BriefingLine(
                     severity="warning" if missed_yesterday else "info",
+                    actionable=True,
                     text=", ".join(parts),
                     source=BriefingSource(route="/health"),
                 )
@@ -548,6 +555,7 @@ class MorningBriefingWorkflow:
             lines.append(
                 BriefingLine(
                     severity="info",
+                    actionable=True,
                     text=f"Recurring {rule.type} due {due_word}: {label} ({rule.amount:.2f})",
                     source=BriefingSource(
                         entity_type="recurring_transaction",
@@ -565,6 +573,7 @@ class MorningBriefingWorkflow:
             lines.append(
                 BriefingLine(
                     severity="info",
+                    actionable=True,
                     text=f'Recurring todo due {due_word}: "{rule.title}"',
                     source=BriefingSource(
                         entity_type="recurring_todo_rule",
@@ -608,6 +617,7 @@ class MorningBriefingWorkflow:
         return [
             BriefingLine(
                 severity="warning",
+                actionable=True,
                 text=f"{total} import{plural} awaiting commit",
                 source=BriefingSource(
                     entity_type="import_batch",

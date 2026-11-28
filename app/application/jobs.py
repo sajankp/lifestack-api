@@ -1501,10 +1501,10 @@ _BRIEFING_SEVERITY_RANK = {"critical": 0, "warning": 1, "info": 2}
 
 async def morning_briefing_job(workspace_id: int | None = None) -> None:
     """Cron-triggered job that composes each workspace's morning briefing
-    (spec-067) and, if not ``all_clear``, writes ONE ``Notification``
-    (category="briefing", severity = the briefing's most severe line, body =
-    its top 3 line texts). All-clear workspaces get nothing — calm by
-    default. Push delivery for this category defaults ON for users with an
+    (spec-067) and, if at least one line is actionable (spec-115), writes ONE
+    ``Notification`` (category="briefing", severity = the most severe
+    actionable line, body = the top 3 actionable line texts). Info-only and
+    all-clear workspaces get nothing — calm by default. Push delivery for this category defaults ON for users with an
     active push subscription even absent an explicit preference row (see
     ``NotificationService.notify``'s "briefing" special case)."""
 
@@ -1572,14 +1572,16 @@ async def morning_briefing_job(workspace_id: int | None = None) -> None:
         )
 
         briefing = await workflow.get_briefing(workspace.id, user_id)
-        if briefing.all_clear:
+        actionable_lines = [line for line in briefing.lines if line.actionable]
+        if not actionable_lines:
+            logger.info("morning_briefing_skipped_nothing_actionable", workspace_id=workspace.id)
             return
 
         top_severity = min(
-            (line.severity for line in briefing.lines),
+            (line.severity for line in actionable_lines),
             key=lambda severity: _BRIEFING_SEVERITY_RANK.get(severity, 3),
         )
-        body = " · ".join(line.text for line in briefing.lines[:3])
+        body = " · ".join(line.text for line in actionable_lines[:3])
         await notification_service.notify(
             workspace_id=workspace.id,
             user_id=user_id,
