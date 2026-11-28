@@ -244,8 +244,9 @@ class BudgetCreate(BaseModel):
 
     @model_validator(mode="after")
     def validate_scope_and_dates(self) -> "BudgetCreate":
-        if (self.category_id is None) == (self.category_group_id is None):
-            raise ValueError("Exactly one of category_id or category_group_id must be set")
+        # Neither set is the overall monthly limit (spec-113 §4.2).
+        if self.category_id is not None and self.category_group_id is not None:
+            raise ValueError("Set at most one of category_id or category_group_id")
         if self.end_month is not None and self.end_month < self.start_month:
             raise ValueError("end_month must be greater than or equal to start_month")
         return self
@@ -473,8 +474,11 @@ class BudgetPerformanceItem(BaseModel):
 
 
 class BudgetSpotlightItem(BaseModel):
-    category_group_id: uuid.UUID
-    category_group_name: str
+    # A spotlight line is either a category budget or a group budget (spec-115 §2.1).
+    category_group_id: uuid.UUID | None = None
+    category_group_name: str | None = None
+    category_id: uuid.UUID | None = None
+    category_name: str | None = None
     budget_amount: Decimal
     actual_amount: Decimal
     utilization_pct: float
@@ -502,6 +506,49 @@ class BudgetPerformanceResponse(BaseModel):
     group_totals: BudgetPerformanceTotals
 
     model_config = ConfigDict(populate_by_name=True, json_encoders={Decimal: str})
+
+
+class MonthBudgetLine(BaseModel):
+    """One active budget row, as a category line or a group line (spec-115 §2.1)."""
+
+    kind: Literal["category", "group", "overall"]
+    category_id: uuid.UUID | None = None
+    category_name: str | None = None
+    category_group_id: uuid.UUID | None = None
+    category_group_name: str | None = None
+    limit: Decimal
+    spent: Decimal
+    remaining: Decimal
+    used_pct: float | None
+    status: Literal["on_track", "warning", "exceeded"]
+    daily_left: Decimal
+    projected_month_end: Decimal
+
+    model_config = ConfigDict(json_encoders={Decimal: str})
+
+
+class MonthBudgetStatus(BaseModel):
+    """The single answer to "am I on budget?" for one month (spec-115 §2.1).
+
+    Amounts are summed as stored: spending transactions carry no currency of
+    their own, so (like the pacing endpoint before it) this assumes one
+    reporting currency per workspace.
+    """
+
+    month: str
+    as_of: date
+    lines: list[MonthBudgetLine] = Field(default_factory=list)
+    # The optional overall monthly limit: its own line over *all* spend, kept out of ``lines``,
+    # ``covered_limit`` and ``breached_count`` so the covered rule above is unchanged.
+    overall: MonthBudgetLine | None = None
+    covered_spend: Decimal
+    covered_limit: Decimal
+    uncovered_spend: Decimal
+    used_pct: float | None
+    breached_count: int
+    total_spend: Decimal
+
+    model_config = ConfigDict(json_encoders={Decimal: str})
 
 
 class SavingsRatePoint(BaseModel):
@@ -564,6 +611,9 @@ class SpendPacingResponse(BaseModel):
     discretionary_burn_rate: Decimal = Decimal("0.00")
     total_budget: Decimal | None = None
     budget_consumed_pct: float | None = None
+    covered_spend: Decimal = Decimal("0.00")
+    uncovered_spend: Decimal = Decimal("0.00")
+    breached_count: int = 0
     target_pace_pct: float
     pacing_delta_pct: float | None = None
     status: Literal["under_budget", "on_track", "over_pacing", "no_budget"]

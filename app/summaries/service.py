@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import date_in_any_window, find_import_revert_windows
@@ -40,11 +40,12 @@ from app.investing.repository import (
 from app.investing.return_metrics_service import ReturnMetricsService
 from app.notifications.service import NotificationService
 from app.spending.models import (
-    SpendingBudget,
     SpendingCategory,
     SpendingTransaction,
     TransactionType,
 )
+from app.spending.repository import BudgetRepository, CategoryGroupRepository, CategoryRepository
+from app.spending.service import BudgetService
 from app.summaries.models import MonthlySummary, WeeklySummary, WorkspaceSummarySetting
 from app.summaries.repository import (
     MonthlySummaryRepository,
@@ -314,7 +315,7 @@ class WeeklySummaryService:
             )
         ).all()
         spending_summary, category_expenses = await self._spending_summary(
-            workspace_id, start_date, spending_rows
+            workspace_id, start_date, spending_rows, end_date
         )
         todo_overdue = int(
             (
@@ -474,7 +475,11 @@ class WeeklySummaryService:
         workspace_id: int,
         week_start: date,
         rows: list,
+        end_date: date | None = None,
     ) -> tuple[dict, list[dict]]:
+        # Budget fields are month-to-date as of the range end (spec-115 §2.1): one week's spend
+        # is never compared with a monthly limit.
+        end_date = end_date or week_start
         currencies = sorted({
             row.default_currency_code for row in rows if row.default_currency_code
         })
@@ -509,6 +514,8 @@ class WeeklySummaryService:
                     "top_categories": [],
                     "budget_utilization_pct": None,
                     "budgets_breached": 0,
+                    "uncovered_expense": None,
+                    "budget_basis": "month_to_date",
                     "recurring_generated_count": 0,
                 },
                 [],
@@ -518,10 +525,8 @@ class WeeklySummaryService:
         totals = breakdown.get(currency or "UNKNOWN", {})
         income = totals.get("income", Decimal("0"))
         expense = totals.get("expense", Decimal("0"))
-        month_start = week_start.replace(day=1)
         category_ids = list(category_totals)
         categories = {}
-        budgets = {}
         if category_ids:
             categories = {
                 row.id: row
@@ -534,29 +539,20 @@ class WeeklySummaryService:
                     )
                 ).scalars()
             }
-            budgets = {
-                row.category_id: row.amount
-                for row in (
-                    await self.session.execute(
-                        select(SpendingBudget).where(
-                            SpendingBudget.workspace_id == workspace_id,
-                            and_(
-                                SpendingBudget.start_month <= month_start,
-                                or_(
-                                    SpendingBudget.end_month.is_(None),
-                                    SpendingBudget.end_month >= month_start,
-                                ),
-                            ),
-                            SpendingBudget.category_id.in_(category_ids),
-                        )
-                    )
-                ).scalars()
-            }
+        budget_status = await BudgetService(
+            BudgetRepository(self.session),
+            CategoryRepository(self.session),
+            CategoryGroupRepository(self.session),
+        ).get_month_budget_status(workspace_id, end_date, as_of=end_date)
+        category_line_by_id = {
+            line.category_id: line for line in budget_status.lines if line.kind == "category"
+        }
         category_details = []
         for category_id, amount in sorted(
             category_totals.items(), key=lambda item: item[1], reverse=True
         ):
-            budget = budgets.get(category_id)
+            category = categories.get(category_id)
+            line = category_line_by_id.get(category.public_id) if category else None
             category_details.append({
                 "name": categories[category_id].name
                 if category_id in categories
@@ -565,9 +561,8 @@ class WeeklySummaryService:
                 "pct_of_total": str(((amount / expense) * Decimal("100")).quantize(Decimal("0.1")))
                 if expense > 0
                 else "0.0",
-                "budget_breached": budget is not None and amount > budget,
+                "budget_breached": line is not None and line.spent > line.limit,
             })
-        total_budget = sum(budgets.values(), Decimal("0"))
         recurring_generated_count = sum(
             1 for row in rows if getattr(row, "recurring_transaction_id", None) is not None
         )
@@ -585,11 +580,15 @@ class WeeklySummaryService:
                     for item in category_details[:5]
                 ],
                 "budget_utilization_pct": str(
-                    ((expense / total_budget) * Decimal("100")).quantize(Decimal("0.1"))
+                    (
+                        (budget_status.covered_spend / budget_status.covered_limit) * Decimal("100")
+                    ).quantize(Decimal("0.1"))
                 )
-                if total_budget > 0
+                if budget_status.covered_limit > 0
                 else None,
-                "budgets_breached": sum(1 for item in category_details if item["budget_breached"]),
+                "budgets_breached": budget_status.breached_count,
+                "uncovered_expense": str(budget_status.uncovered_spend),
+                "budget_basis": "month_to_date",
                 "recurring_generated_count": recurring_generated_count,
             },
             category_details,

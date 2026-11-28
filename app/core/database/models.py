@@ -11,6 +11,7 @@ from app.finance.models import (  # noqa: F401
     CapitalTransfer,
     Currency,
     FxRate,
+    TaxLossCarryForward,
     UserFinanceSetting,
     WorkspaceCurrency,
     WorkspaceFinanceSetting,

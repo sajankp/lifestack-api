@@ -10,6 +10,10 @@ from app.notifications.repository import NotificationRepository, PushSubscriptio
 # subscription-status per user instead of re-querying them once per notify().
 _UNSET = object()
 
+# Categories that default to push-ON (with an active subscription) when the user has no
+# explicit preference row. An explicit row, muted or not, always wins.
+_PUSH_DEFAULT_ON_CATEGORIES = frozenset({"briefing", "weekly_wealth"})
+
 
 class NotificationService:
     def __init__(self, repository: NotificationRepository):
@@ -49,13 +53,14 @@ class NotificationService:
 
         # Push is opt-in: no preference row means channel_push defaults to
         # False, same as the model default (spec-052) — EXCEPT the
-        # "briefing" category (spec-067 owner decision), which defaults to
+        # "briefing" category (spec-067 owner decision) and, by the same reasoning, the
+        # "weekly_wealth" category (spec-115), which default to
         # push-ON absent an explicit row when the user already has an
         # active push subscription (subscribing already expressed intent;
         # an explicit preference row, muted or not, always wins over this
         # default). Every other category is unaffected.
         should_push = bool(pref and pref.channel_push)
-        if pref is None and category == "briefing":
+        if pref is None and category in _PUSH_DEFAULT_ON_CATEGORIES:
             if has_push_subscription is None:
                 has_push_subscription = await self.repository.has_active_push_subscription(
                     workspace_id, user_id

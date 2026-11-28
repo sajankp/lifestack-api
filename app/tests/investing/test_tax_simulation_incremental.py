@@ -16,6 +16,7 @@ import pytest
 from app.investing.tax.engine import compute_tax_estimate
 from app.investing.tax.gains import OrderView, TaxLot
 from app.investing.tax.regime import FOREIGN_REGIME, INDIAN_REGIME
+from app.investing.tax.set_off import CarryForwardRow
 from app.investing.tax.simulation import (
     HoldingSnapshot,
     LotSnapshot,
@@ -106,6 +107,32 @@ def _sell_indian(holding, qty, price, *, when="2026-10-16T00:00:00+00:00", reali
 LT_LOT = ("1", "1000", "100", "2024-01-01T00:00:00+00:00")
 
 
+class TestBroughtForwardLosses:
+    """spec-114 T2: the FY baseline the simulator prices on top of includes recorded losses."""
+
+    def test_recorded_losses_lower_the_before_figure_like_the_summary_does(self):
+        buy = _order("buy", "b-r", "1000", "100", "2024-01-01T00:00:00+00:00")
+        sell = _order("sell", "s-r", "1000", "300", "2026-06-10T00:00:00+00:00")  # +2 lakh LTCG
+        realised = _realised(buy, sell)
+        rows = [
+            CarryForwardRow(
+                applies_to_fy="2026-27",
+                arising_fy="2025-26",
+                term="short_term",
+                amount_inr=Decimal("40000"),
+            )
+        ]
+        h = _holding([_lot(*LT_LOT)])
+
+        plain = _sell_indian(h, "400", "225", realised=realised)
+        with_rows = _sell_indian(h, "400", "225", realised=realised, carry_forward_rows=rows)
+
+        assert plain.tax_before_inr == Decimal("9750.00")  # (2,00,000 - 1,25,000) x 12.5% x 1.04
+        # 2,00,000 - 40,000 brought-forward = 1,60,000 -> 35,000 above the exemption.
+        assert with_rows.tax_before_inr == Decimal("4550.00")
+        assert with_rows.ltcg_exemption_remaining_inr == Decimal("0.00")
+
+
 class TestIncrementalExemption:
     def _realised_ltcg(self, gain_per_unit: str, qty: str = "1000"):
         buy = _order("buy", "b-r", qty, "100", "2024-01-01T00:00:00+00:00")
@@ -167,7 +194,8 @@ class TestIncrementalExemption:
         assert result.tax_before_inr == Decimal("9750.00")
         assert result.tax_after_inr == Decimal("5850.00")
         assert result.tax_inr == Decimal("-3900.00")
-        assert any("cross-bucket" in a for a in result.assumptions)
+        # spec-114: the note used to say cross-bucket set-off was "not modelled"; it is now.
+        assert any("set off across buckets" in a for a in result.assumptions)
 
     def test_realised_lots_from_another_fy_are_ignored(self):
         buy = _order("buy", "b-o", "1000", "100", "2024-01-01T00:00:00+00:00")

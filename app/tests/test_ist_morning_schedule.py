@@ -126,7 +126,7 @@ async def test_interval_and_weekly_summary_jobs_unchanged(running_scheduler):
     """spec-089 retimes only the fixed daily-cron cluster -- interval jobs and
     the hourly cadence-gated weekly_summary cron are untouched."""
     assert scheduler.get_job("budget_guardrails") is not None
-    assert scheduler.get_job("kpi_guardrails") is not None
+    assert scheduler.get_job("kpi_guardrails") is None  # spec-113 step 5: disabled by default
     assert scheduler.get_job("push_delivery") is not None
     assert scheduler.get_job("email_delivery") is not None
     assert scheduler.get_job("todo_reminder") is not None

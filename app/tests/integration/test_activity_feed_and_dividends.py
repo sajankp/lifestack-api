@@ -226,7 +226,8 @@ async def test_unified_activity_feed_endpoint(client: AsyncClient):
     feed_res = await client.get("/v1/finance/activity-feed")
     assert feed_res.status_code == 200, feed_res.text
     data = feed_res.json()
-    assert data["total"] >= 5  # spend(1), transfer(2: out+in), order(1), dividend(1) = 5 items
+    # spend(1), transfer(1: one row for both sides, spec-113 §2.1), order(1), dividend(1)
+    assert data["total"] == 4
     items = data["items"]
 
     types_found = {item["event_type"] for item in items}

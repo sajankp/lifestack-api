@@ -26,6 +26,7 @@ from app.application.jobs import (
     session_cleanup_job,
     todo_reminder_job,
     weekly_summary_job,
+    weekly_wealth_push_job,
 )
 from app.core.database import postgres
 from app.finance.repository import AccountRepository, CurrencyRepository
@@ -147,6 +148,7 @@ JOBS = {
     "session_cleanup": session_cleanup_job,
     "todo_reminder": todo_reminder_job,
     "weekly_summary": weekly_summary_job,
+    "weekly_wealth_push": weekly_wealth_push_job,
 }
 
 
@@ -165,6 +167,7 @@ WORKSPACE_SCOPED_JOBS = {
     "recurring_transactions",
     "todo_reminder",
     "weekly_summary",
+    "weekly_wealth_push",
     "recompute_holding_costs",
 }
 

@@ -174,8 +174,33 @@ class ActivityFeedService:
                     else:
                         fx_display = f"{round(tf.fx_rate_used, 4)} {tf.to_currency_code}/{tf.from_currency_code}"
 
+                if filter_internal_acc_id is None:
+                    # "All accounts": one row per transfer, showing both sides (spec-113 §2.1).
+                    items.append(
+                        ActivityFeedItem(
+                            id=uuid.uuid5(uuid.NAMESPACE_OID, f"transfer:{tf.public_id}"),
+                            event_type="transfer",
+                            date=_ensure_utc(tf.occurred_at),
+                            description=f"{from_acc.name} → {to_acc.name}",
+                            amount=f"-{tf.gross_amount:.2f}",
+                            currency=tf.from_currency_code,
+                            amount_in=f"+{tf.net_amount_received:.2f}",
+                            currency_in=tf.to_currency_code,
+                            account_id=from_acc.public_id,
+                            account_name=from_acc.name,
+                            account_type=from_acc.account_type,
+                            counterpart_account_id=to_acc.public_id,
+                            counterpart_account_name=to_acc.name,
+                            fx_rate=str(tf.fx_rate_used) if tf.fx_rate_used else None,
+                            fx_display=fx_display,
+                            source_ref=tf.public_id,
+                        )
+                    )
+                    continue
+
+                # With an account filter: that account's side only, under the same ids as before.
                 # Outflow item
-                if filter_internal_acc_id is None or tf.from_account_id == filter_internal_acc_id:
+                if tf.from_account_id == filter_internal_acc_id:
                     outflow_id = uuid.uuid5(uuid.NAMESPACE_OID, f"transfer:{tf.public_id}:outflow")
                     items.append(
                         ActivityFeedItem(
@@ -197,7 +222,7 @@ class ActivityFeedService:
                     )
 
                 # Inflow item
-                if filter_internal_acc_id is None or tf.to_account_id == filter_internal_acc_id:
+                if tf.to_account_id == filter_internal_acc_id:
                     inflow_id = uuid.uuid5(uuid.NAMESPACE_OID, f"transfer:{tf.public_id}:inflow")
                     items.append(
                         ActivityFeedItem(

@@ -2,8 +2,10 @@ import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 
+from app.auth.dependencies import get_user_repo
+from app.auth.repository import UserRepository
 from app.config import settings
 from app.core.audit import AuditLogger, date_in_any_window, find_import_revert_windows
 from app.core.cache import ResponseCache
@@ -17,6 +19,7 @@ from app.core.dependencies import (
     get_finance_fx_rate_service,
     get_finance_lrs_service,
     get_finance_net_worth_service,
+    get_finance_period_change_service,
     get_finance_setting_service,
     get_finance_statement_service,
     get_finance_transfer_service,
@@ -31,6 +34,12 @@ from app.finance.activity_schemas import ActivityFeedResponse
 from app.finance.activity_service import ActivityFeedService
 from app.finance.lrs_service import LrsService
 from app.finance.models import CurrencyDisplayPreference
+from app.finance.period_change import (
+    MAX_RANGE_DAYS,
+    PERIOD_DAYS,
+    PeriodChangeService,
+    resolve_period_window,
+)
 from app.finance.schemas import (
     AccountBalanceResponse,
     AccountCreate,
@@ -46,6 +55,7 @@ from app.finance.schemas import (
     LrsSummaryResponse,
     NetWorthHistoryItem,
     NetWorthResponse,
+    PeriodChangeResponse,
     ReconciliationSummary,
     UserFinanceSettingResponse,
     UserFinanceSettingUpdate,
@@ -503,6 +513,39 @@ async def get_net_worth(
         key, result.model_dump(mode="json"), ttl_seconds=settings.NET_WORTH_CACHE_TTL_SECONDS
     )
     return result
+
+
+@router.get("/period-change", response_model=PeriodChangeResponse)
+async def get_period_change(
+    period_change_service: Annotated[
+        PeriodChangeService, Depends(get_finance_period_change_service)
+    ],
+    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
+    current_user: Annotated[dict, Depends(get_current_user)],
+    user_repo: Annotated[UserRepository, Depends(get_user_repo)],
+    period: Annotated[str | None, Query()] = None,
+    from_date: Annotated[date | None, Query(alias="from")] = None,
+    to_date: Annotated[date | None, Query(alias="to")] = None,
+):
+    """Net worth and investments change over ``period`` (day|week|month|year, ending today in
+    the user's timezone) or an explicit ``from``/``to``, with saved vs. markets & other and new
+    money vs. growth split out (spec-115 §2.4)."""
+    if period is not None:
+        if from_date is not None or to_date is not None:
+            raise ValidationError(detail="Use either period or from/to, not both")
+        if period not in PERIOD_DAYS:
+            raise ValidationError(detail=f"period must be one of {', '.join(PERIOD_DAYS)}")
+        user = await user_repo.get_by_id(current_user["id"])
+        start, end = resolve_period_window(period=period, tz_name=user.timezone if user else None)
+    elif from_date is not None and to_date is not None:
+        start, end = from_date, to_date
+        if start > end:
+            raise ValidationError(detail="from must not be after to")
+        if (end - start).days > MAX_RANGE_DAYS:
+            raise ValidationError(detail=f"Date range cannot exceed {MAX_RANGE_DAYS} days")
+    else:
+        raise ValidationError(detail="Provide period, or both from and to")
+    return await period_change_service.get_change(workspace_id, start, end)
 
 
 @router.get("/net-worth/history", response_model=list[NetWorthHistoryItem])

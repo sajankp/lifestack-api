@@ -443,6 +443,18 @@ class TestListTaxLots:
         assert list_tax_lots(holding()) == []
 
 
+# spec-114 T3: a harvest candidate is valued by the engine diff against the year's realised gains
+# (see test_tax_harvest_marginal.py for the full matrix); these keep the original scenarios alive.
+_FOR_ST = (RegimeType.foreign, "short_term")
+_FOR_LT = (RegimeType.foreign, "long_term")
+_SLAB30 = TaxProfile(
+    other_income=Decimal("3000000"),
+    slab_override_pct=Decimal("0.30"),
+    surcharge_override_pct=Decimal("0"),
+)
+_AS_OF = datetime(2026, 10, 16, tzinfo=UTC)
+
+
 class TestHarvestCandidates:
     def test_ranks_by_tax_saved(self):
         h1 = holding(
@@ -461,21 +473,29 @@ class TestHarvestCandidates:
         candidates = harvest_candidates(
             [h1, h2],
             {1: Decimal("100"), 2: Decimal("200")},
-            as_of=datetime(2026, 10, 16, tzinfo=UTC),
-            stcg_rate_pct=Decimal("0.30"),
+            as_of=_AS_OF,
+            fx_rates={"USD": Decimal("90")},
+            realised_buckets={_FOR_ST: Decimal("500000"), _FOR_LT: Decimal("200000")},
+            profile=_SLAB30,
         )
         assert [c.holding_id for c in candidates] == [2, 2, 1]
-        # h2 lot 2: loss 1000 @ 30% = 300; lot 3: loss 1000 @ 30% = 300
-        # (tie broken by input order); h1 lot 1: loss 1000 @ 12.5% = 125.
-        assert [c.tax_saved_native for c in candidates] == [
-            Decimal("300.00"),
-            Decimal("300.00"),
-            Decimal("125.00"),
+        # Each loss is 1,000 USD = 90,000 INR. Short-term at 30% + 4% cess = 28,080 INR
+        # (tie broken by input order); long-term at 12.5% + 4% cess = 11,700 INR.
+        assert [c.tax_saved_inr for c in candidates] == [
+            Decimal("28080.00"),
+            Decimal("28080.00"),
+            Decimal("11700.00"),
         ]
-        assert candidates[0].rate_pct == Decimal("0.30")
-        assert candidates[2].rate_pct == Decimal("0.125")
-        assert candidates[0].reason.startswith("Short-term loss of 1000.00 at 30%")
-        assert candidates[2].reason.startswith("Long-term loss of 1000.00 at 12.5%")
+        assert [c.tax_saved_native for c in candidates] == [
+            Decimal("312.00"),
+            Decimal("312.00"),
+            Decimal("130.00"),
+        ]
+        assert candidates[0].rate_pct == Decimal("0.3120")
+        assert candidates[2].rate_pct == Decimal("0.1300")
+        assert candidates[0].reason.startswith("Short-term loss of 1000.00")
+        assert "saves ₹28,080.00 this year" in candidates[0].reason
+        assert candidates[2].reason.startswith("Long-term loss of 1000.00")
 
     def test_profitable_lots_are_excluded(self):
         h = holding(lots=(lot(1, "10", "100", "2024-01-15T00:00:00+00:00"),))
@@ -488,7 +508,8 @@ class TestHarvestCandidates:
         h = holding(lots=(lot(1, "10", "100", "2024-01-15T00:00:00+00:00"),))
         assert harvest_candidates([h], {}, as_of=datetime(2026, 10, 16, tzinfo=UTC)) == []
 
-    def test_foreign_short_term_is_slab_dependent_and_ranks_last(self):
+    def test_foreign_short_term_uses_the_slab_without_an_stcg_rate(self):
+        """Was ``..._is_slab_dependent_and_ranks_last``: the engine knows the slab now."""
         h = holding(
             lots=(lot(1, "10", "100", "2026-01-15T00:00:00+00:00"),),  # short-term at sale
         )
@@ -499,32 +520,37 @@ class TestHarvestCandidates:
         candidates = harvest_candidates(
             [h, h_lt],
             {1: Decimal("50"), 2: Decimal("100")},
-            as_of=datetime(2026, 10, 16, tzinfo=UTC),
+            as_of=_AS_OF,
+            fx_rates={"USD": Decimal("90")},
+            realised_buckets={_FOR_ST: Decimal("100000"), _FOR_LT: Decimal("200000")},
+            profile=_SLAB30,
         )
-        assert [c.holding_id for c in candidates] == [2, 1]
-        assert candidates[0].rate_pct == Decimal("0.125")
-        assert candidates[0].tax_saved_native == Decimal("125.00")
-        assert candidates[1].rate_pct is None
-        assert candidates[1].tax_saved_native is None
-        assert "slab" in candidates[1].reason
+        # 500 USD short-term = 45,000 INR x 31.2% = 14,040; 1,000 USD long-term = 90,000 x 13%.
+        assert [c.holding_id for c in candidates] == [1, 2]
+        assert candidates[0].tax_saved_inr == Decimal("14040.00")
+        assert candidates[0].rate_pct == Decimal("0.3120")
+        assert candidates[1].tax_saved_inr == Decimal("11700.00")
+        assert candidates[1].rate_pct == Decimal("0.1300")
 
     def test_fx_converts_tax_saved(self):
         h = holding(lots=(lot(1, "10", "200", "2022-01-15T00:00:00+00:00"),))
         candidates = harvest_candidates(
             [h],
             {1: Decimal("100")},
-            as_of=datetime(2026, 10, 16, tzinfo=UTC),
+            as_of=_AS_OF,
             fx_rates={"USD": Decimal("90")},
+            realised_buckets={_FOR_LT: Decimal("200000")},
+            profile=_SLAB30,
         )
         [c] = candidates
-        assert c.tax_saved_native == Decimal("125.00")
-        assert c.tax_saved_inr == Decimal("11250.00")
+        assert c.tax_saved_inr == Decimal("11700.00")  # 90,000 x 12.5% x 1.04
+        assert c.tax_saved_native == Decimal("130.00")
 
     def test_mixed_currencies_rank_by_inr_not_native_amount(self):
-        # USD lot: loss 1000 USD long-term @12.5% -> 125 USD = INR 11,250 at 90.
-        # INR lot:  loss 5000 INR long-term @12.5% -> INR 625.
-        # Ranked on raw native numbers the INR lot (625) would beat the USD
-        # lot (125) even though it saves 18x less tax.
+        # USD lot: loss 1000 USD = INR 90,000 -> saves INR 11,700 at 12.5% + cess.
+        # INR lot:  loss 5000 INR -> INR 650.
+        # Ranked on raw native numbers the INR lot would beat the USD lot (650 > 130)
+        # even though it saves 18x less tax.
         usd = holding(
             holding_id=1,
             currency="USD",
@@ -540,14 +566,16 @@ class TestHarvestCandidates:
         candidates = harvest_candidates(
             [inr, usd],
             {1: Decimal("100"), 2: Decimal("200")},
-            as_of=datetime(2026, 10, 16, tzinfo=UTC),
+            as_of=_AS_OF,
             fx_rates={"USD": Decimal("90")},
+            realised_buckets={_FOR_LT: Decimal("200000")},
+            profile=_SLAB30,
         )
         assert [c.holding_id for c in candidates] == [1, 2]
-        assert candidates[0].tax_saved_inr == Decimal("11250.00")
+        assert candidates[0].tax_saved_inr == Decimal("11700.00")
         # INR holdings are never converted with the USD rate.
-        assert candidates[1].tax_saved_native == Decimal("625.00")
-        assert candidates[1].tax_saved_inr == Decimal("625.00")
+        assert candidates[1].tax_saved_native == Decimal("650.00")
+        assert candidates[1].tax_saved_inr == Decimal("650.00")
 
     def test_currency_without_rate_ranks_after_priced_lots(self):
         usd = holding(
@@ -565,10 +593,14 @@ class TestHarvestCandidates:
         candidates = harvest_candidates(
             [usd, inr],
             {1: Decimal("100"), 2: Decimal("200")},
-            as_of=datetime(2026, 10, 16, tzinfo=UTC),
+            as_of=_AS_OF,
+            realised_buckets={_FOR_LT: Decimal("200000")},
+            profile=_SLAB30,
         )
-        # No USD rate supplied: the USD lot's INR value is unknown, so it
-        # cannot be ranked against the INR lot and sorts after it.
+        # No USD rate supplied: the USD lot's INR value is unknown, so it cannot be valued
+        # (the engine diff is in INR) and sorts after the INR lot. Its own loss is still shown.
         assert [c.holding_id for c in candidates] == [2, 1]
-        assert candidates[0].tax_saved_inr == Decimal("625.00")
+        assert candidates[0].tax_saved_inr == Decimal("650.00")
         assert candidates[1].tax_saved_inr is None
+        assert candidates[1].tax_saved_native is None
+        assert candidates[1].unrealised_loss_native == Decimal("1000.00")

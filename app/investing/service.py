@@ -1612,6 +1612,7 @@ class InstrumentService:
             instrument_type=global_instrument.instrument_type,
             isin=global_instrument.isin,
             exchange=global_instrument.exchange,
+            lock_in_months=global_instrument.lock_in_months,
             company_id=global_instrument.company_id,
             provider_key=global_instrument.provider_key,
         )
@@ -1629,7 +1630,8 @@ class InstrumentService:
             # A per-holding tax override (spec-099) is a workspace fact, so
             # fork the global row into a workspace-scoped one that shadows
             # it, then apply the change there. The global row is left alone.
-            if "exchange_country_override" not in payload.model_dump(exclude_unset=True):
+            workspace_facts = {"exchange_country_override", "lock_in_months"}
+            if not workspace_facts & payload.model_dump(exclude_unset=True).keys():
                 raise ForbiddenError(detail="Cannot modify a global instrument reference")
             instrument = await self._fork_instrument_for_workspace(workspace_id, instrument)
 
@@ -1645,6 +1647,9 @@ class InstrumentService:
         # clears it, so the field must be set even when it is None.
         if "exchange_country_override" in update_data:
             instrument.exchange_country_override = update_data["exchange_country_override"]
+        # ELSS-style lock-in (spec-113 §5.5): the owner's confirmation; null clears it.
+        if "lock_in_months" in update_data:
+            instrument.lock_in_months = update_data["lock_in_months"]
         if payload.isin is not None:
             instrument.isin = payload.isin
 

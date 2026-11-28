@@ -52,6 +52,8 @@ from app.health.service import HealthService
 from app.imports.models import ImportBatch, ImportPreviewRow
 from app.imports.repository import ImportRepository
 from app.investing.performance_service import PerformanceService
+from app.investing.tax_whatif_service import TaxWhatIfService
+from app.investing.tax_whatif_views import tax_dates_response
 from app.notifications.email import send_email
 from app.notifications.models import Notification
 from app.notifications.push import send_web_push
@@ -164,6 +166,7 @@ class DashboardSummaryWorkflow:
             todos_res = TodosSummary(status="unavailable")
 
         spending_res = SpendingSummary()
+        month_budget = None
         try:
             start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
             category_totals = await self.transaction_service.get_category_totals(
@@ -202,40 +205,39 @@ class DashboardSummaryWorkflow:
                 })
             top_overspent_categories.sort(key=lambda item: item["overspend"], reverse=True)
 
-            perf = await self.budget_service.get_budget_performance(
-                workspace_id, start_of_month.date(), start_of_month.date()
+            budget_status = await self.budget_service.get_month_budget_status(
+                workspace_id, start_of_month.date()
             )
 
-            _, last_day = calendar.monthrange(now.year, now.month)
-            days_remaining = max(1, last_day - now.day + 1)
-
+            # Category and group budgets alike, most-used first (spec-115 §2.1).
             spotlight_items = []
-            for item in perf.groups:
-                if item.budget_amount is None or item.budget_amount == Decimal("0"):
+            for line in budget_status.lines:
+                if line.limit == Decimal("0"):
                     continue
-
-                remaining = item.remaining or Decimal("0")
-                daily_amount_left = max(Decimal("0"), remaining / Decimal(str(days_remaining)))
-
                 spotlight_items.append(
                     BudgetSpotlightItem(
-                        category_group_id=item.category_group_id,
-                        category_group_name=item.category_group_name,
-                        budget_amount=item.budget_amount,
-                        actual_amount=item.actual_amount,
-                        utilization_pct=item.utilization_pct or 0.0,
-                        remaining=remaining,
-                        status=item.status,
-                        daily_amount_left=daily_amount_left,
+                        category_group_id=line.category_group_id,
+                        category_group_name=line.category_group_name,
+                        category_id=line.category_id,
+                        category_name=line.category_name,
+                        budget_amount=line.limit,
+                        actual_amount=line.spent,
+                        utilization_pct=line.used_pct or 0.0,
+                        remaining=line.remaining,
+                        status=line.status,
+                        daily_amount_left=line.daily_left,
                     )
                 )
 
             spotlight_items.sort(key=lambda x: x.utilization_pct, reverse=True)
 
+            month_budget = budget_status
             spending_res = SpendingSummary(
                 status="available",
                 month_spent=month_spent,
                 budget_spotlight=spotlight_items[:2],
+                budgets_tracked=len(budget_status.lines),
+                uncovered_spend=budget_status.uncovered_spend,
                 top_overspent_categories=top_overspent_categories[:5],
             )
         except Exception:
@@ -268,6 +270,7 @@ class DashboardSummaryWorkflow:
             spending=spending_res,
             investing=investing_res,
             system=SystemSummary(generated_at=now),
+            month_budget=month_budget,
         )
 
 
@@ -294,11 +297,15 @@ _DOMAIN_NET_WORTH = 5
 _DOMAIN_PENDING_REVIEW = 6
 _DOMAIN_WEEKLY_SUMMARY = 7
 _DOMAIN_FRESH_INSIGHTS = 8
+_DOMAIN_TAX_DATES = 9
+# Tax dates (advance tax, LRS 180-day mark, long-term date, ELSS unlock) join the briefing this
+# close to the day, so nothing is nagged about weeks ahead (spec-113 §5.4).
+_TAX_DATES_WINDOW_DAYS = 7
 
 _INSIGHT_ENTITY_ROUTES = {
-    "spending_category_anomaly": "/spending",
-    "spending_budget_pace": "/spending",
-    "spending_category_recurring": "/spending",
+    "spending_category_anomaly": "/money/spending",
+    "spending_budget_pace": "/money/budget",
+    "spending_category_recurring": "/money/budget",
 }
 
 
@@ -321,6 +328,7 @@ class MorningBriefingWorkflow:
         finance_setting_repo: FinanceSettingRepository,
         health_service: HealthService | None = None,
         user_repo: UserRepository | None = None,
+        tax_whatif_service: TaxWhatIfService | None = None,
     ):
         self.todo_service = todo_service
         self.budget_service = budget_service
@@ -332,6 +340,7 @@ class MorningBriefingWorkflow:
         self.finance_setting_repo = finance_setting_repo
         self.health_service = health_service
         self.user_repo = user_repo
+        self.tax_whatif_service = tax_whatif_service
 
     async def get_briefing(self, workspace_id: int, user_id: int) -> BriefingResponse:
         now = datetime.now(UTC)
@@ -355,6 +364,7 @@ class MorningBriefingWorkflow:
             (_DOMAIN_PENDING_REVIEW, self._pending_review_lines(workspace_id)),
             (_DOMAIN_WEEKLY_SUMMARY, self._weekly_summary_lines(workspace_id, now)),
             (_DOMAIN_FRESH_INSIGHTS, self._fresh_insight_lines(workspace_id, user_id, now)),
+            (_DOMAIN_TAX_DATES, self._tax_date_lines(workspace_id, user_tz)),
         ]
         for domain_order, coro in builders:
             try:
@@ -384,10 +394,14 @@ class MorningBriefingWorkflow:
 
         if len(lines) > _BRIEFING_MAX_LINES:
             overflow_count = len(lines) - (_BRIEFING_MAX_LINES - 1)
+            hidden_actionable = any(line.actionable for line in lines[_BRIEFING_MAX_LINES - 1 :])
             lines = lines[: _BRIEFING_MAX_LINES - 1]
             lines.append(
                 BriefingLine(
                     severity="info",
+                    # The note stands in for what it hides: it must not turn a day with an
+                    # actionable item into "all clear".
+                    actionable=hidden_actionable,
                     text=f"...and {overflow_count} more item{'s' if overflow_count != 1 else ''}",
                     source=BriefingSource(route="/notifications"),
                 )
@@ -403,7 +417,7 @@ class MorningBriefingWorkflow:
 
         return BriefingResponse(
             generated_at=now,
-            all_clear=len(lines) == 0,
+            all_clear=not any(line.actionable for line in lines),
             reporting_currency=reporting_currency,
             lines=lines,
         )
@@ -423,6 +437,7 @@ class MorningBriefingWorkflow:
         return [
             BriefingLine(
                 severity="critical",
+                actionable=True,
                 text=text,
                 source=BriefingSource(
                     entity_type="todo",
@@ -443,6 +458,7 @@ class MorningBriefingWorkflow:
         return [
             BriefingLine(
                 severity="warning",
+                actionable=True,
                 text=f'{len(due_today)} task{plural} due today — next: "{top.title}"',
                 source=BriefingSource(
                     entity_type="todo", entity_public_id=str(top.public_id), route="/todo"
@@ -481,6 +497,7 @@ class MorningBriefingWorkflow:
             lines.append(
                 BriefingLine(
                     severity="warning" if missed_yesterday else "info",
+                    actionable=True,
                     text=", ".join(parts),
                     source=BriefingSource(route="/health"),
                 )
@@ -502,35 +519,35 @@ class MorningBriefingWorkflow:
 
     async def _budget_guardrail_lines(self, workspace_id: int, now: datetime) -> list[BriefingLine]:
         today = now.date()
-        month_start = today.replace(day=1)
-        perf = await self.budget_service.get_budget_performance(
-            workspace_id, month_start, month_start
+        status = await self.budget_service.get_month_budget_status(
+            workspace_id, today.replace(day=1), as_of=today
         )
         _, days_in_month = calendar.monthrange(today.year, today.month)
         days_remaining = max(1, days_in_month - today.day + 1)
 
         lines: list[BriefingLine] = []
-        for item in perf.groups:
-            if item.budget_amount is None or item.budget_amount == Decimal("0"):
+        for item in status.lines:
+            if item.limit == Decimal("0"):
                 continue
-            utilization_pct = item.utilization_pct or 0.0
+            utilization_pct = item.used_pct or 0.0
             if utilization_pct < _BRIEFING_BUDGET_WARNING_PCT:
                 continue
             severity = "critical" if utilization_pct >= _BRIEFING_BUDGET_CRITICAL_PCT else "warning"
             day_word = "day" if days_remaining == 1 else "days"
+            is_group = item.kind == "group"
+            entity_id = item.category_group_id if is_group else item.category_id
             lines.append(
                 BriefingLine(
                     severity=severity,
+                    actionable=True,
                     text=(
-                        f"{item.category_group_name} budget at {utilization_pct:.0f}% "
-                        f"with {days_remaining} {day_word} left"
+                        f"{item.category_group_name if is_group else item.category_name} "
+                        f"budget at {utilization_pct:.0f}% with {days_remaining} {day_word} left"
                     ),
                     source=BriefingSource(
-                        entity_type="budget_group",
-                        entity_public_id=str(item.category_group_id)
-                        if item.category_group_id
-                        else None,
-                        route="/spending?tab=budgets",
+                        entity_type="budget_group" if is_group else "budget_category",
+                        entity_public_id=str(entity_id) if entity_id else None,
+                        route="/money/budget",
                     ),
                 )
             )
@@ -550,11 +567,12 @@ class MorningBriefingWorkflow:
             lines.append(
                 BriefingLine(
                     severity="info",
+                    actionable=True,
                     text=f"Recurring {rule.type} due {due_word}: {label} ({rule.amount:.2f})",
                     source=BriefingSource(
                         entity_type="recurring_transaction",
                         entity_public_id=str(rule.public_id),
-                        route="/spending?tab=recurring",
+                        route="/money/budget",
                     ),
                 )
             )
@@ -567,6 +585,7 @@ class MorningBriefingWorkflow:
             lines.append(
                 BriefingLine(
                     severity="info",
+                    actionable=True,
                     text=f'Recurring todo due {due_word}: "{rule.title}"',
                     source=BriefingSource(
                         entity_type="recurring_todo_rule",
@@ -597,9 +616,58 @@ class MorningBriefingWorkflow:
             BriefingLine(
                 severity="warning" if degraded else "info",
                 text=text,
-                source=BriefingSource(route="/investing"),
+                source=BriefingSource(route="/portfolio"),
             )
         ]
+
+    async def _tax_date_lines(self, workspace_id: int, user_tz: str) -> list[BriefingLine]:
+        """Tax dates due within a week, each an actionable line (spec-113 §5.4).
+
+        The briefing also loads on Today, so this asks the service for the cheap path: lots and
+        orders only, and the year's estimate (a FIFO replay) only when an advance-tax instalment
+        is itself within the window.
+        """
+        if self.tax_whatif_service is None:
+            return []
+        report = await self.tax_whatif_service.tax_dates(
+            workspace_id,
+            horizon_days=_TAX_DATES_WINDOW_DAYS,
+            timezone_name=user_tz,
+            advance_within_days=_TAX_DATES_WINDOW_DAYS,
+        )
+        lines: list[BriefingLine] = []
+        for item in tax_dates_response(report)["dates"]:
+            days = item["days_until"]
+            if not 0 <= days <= _TAX_DATES_WINDOW_DAYS:
+                continue
+            when = "today" if days == 0 else "tomorrow" if days == 1 else f"in {days} days"
+            severity = "info"
+            if item["kind"] == "advance_tax":
+                outstanding = Decimal(item["outstanding_inr"])
+                if outstanding <= 0:
+                    continue
+                severity = "warning"
+                text = f"Advance tax due {when}: about ₹{outstanding:,.2f} (estimate)"
+            elif item["kind"] == "lrs_repatriation":
+                severity = "warning"
+                amount = Decimal(item["unreinvested_native"])
+                text = (
+                    f"Foreign sale proceeds: {item['currency']} {amount:,.2f} to reinvest or "
+                    f"bring back {when}"
+                )
+            elif item["kind"] == "long_term":
+                text = f"{item['symbol']} turns long-term {when}"
+            else:
+                text = f"{item['symbol']} unlocks {when}"
+            lines.append(
+                BriefingLine(
+                    severity=severity,
+                    actionable=True,
+                    text=text,
+                    source=BriefingSource(route="/portfolio/tax"),
+                )
+            )
+        return lines
 
     async def _pending_review_lines(self, workspace_id: int) -> list[BriefingLine]:
         batches, total = await self.import_repo.list_pending_review(workspace_id, limit=1)
@@ -610,11 +678,12 @@ class MorningBriefingWorkflow:
         return [
             BriefingLine(
                 severity="warning",
+                actionable=True,
                 text=f"{total} import{plural} awaiting commit",
                 source=BriefingSource(
                     entity_type="import_batch",
                     entity_public_id=str(top.public_id) if top else None,
-                    route="/imports",
+                    route="/settings/data",
                 ),
             )
         ]
@@ -637,7 +706,7 @@ class MorningBriefingWorkflow:
                 source=BriefingSource(
                     entity_type="weekly_summary",
                     entity_public_id=str(latest.public_id),
-                    route="/summaries",
+                    route="/",
                 ),
             )
         ]

@@ -1880,7 +1880,7 @@
     },
     {
       "annotations": null,
-      "description": "Get the capital gains tax estimate for a workspace and financial year.\n\nReturns the LTCG and STCG buckets with their tax, the per-lot\ndetail, the FX rates used (with their source), and the assumptions\nbehind the number. This is an estimate, not a filing-ready\nliability.\n\n`fy` is an Indian financial year label such as \"2026-27\" and\ndefaults to the current one.",
+      "description": "Get the capital gains tax estimate for a workspace and financial year.\n\nReturns the LTCG and STCG buckets with their tax, the per-lot\ndetail, the FX rates used (with their source), and the assumptions\nbehind the number. Losses are set off across buckets, highest-taxed\ngain first: each bucket shows `set_off_inr` and `taxable_inr`, and the\nresult lists `set_off_steps`, the `unabsorbed_loss` and the\n`carry_forward` rows used, remaining and expired. This is an\nestimate, not a filing-ready liability.\n\n`fy` is an Indian financial year label such as \"2026-27\" and\ndefaults to the current one.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -2056,7 +2056,7 @@
     },
     {
       "annotations": null,
-      "description": "Read-only: unrealised-loss lots worth realising for tax, best first.\n\nScans every non-zero holding's open lots against its latest stored\nprice, ranks loss lots by the tax the loss would save (converted to\nINR so mixed currencies compare), and reports each lot's price date\nand whether that price is stale. Holdings with no stored price or no\nopen lots are listed under `skipped_holdings`, never guessed. A\nforeign short-term loss follows your slab, so it is ranked last\nunless you pass `stcg_rate_percent` (e.g. \"30\").\n\n`limit` 1-200 caps the returned candidates (candidate_count is the\ntotal).",
+      "description": "Read-only: unrealised-loss lots worth realising for tax, best first.\n\nScans every non-zero holding's open lots against its latest stored\nprice and ranks loss lots by the tax realising each one would save\nTHIS year (`saves_now_inr`): the drop in the year's estimated tax with\nand without that lot's loss, after set-off and any recorded\nbrought-forward losses. A loss no gain can absorb saves nothing now\nand is shown in `adds_to_carry_forward_inr` instead. Each lot is\nvalued on its own, in INR so mixed currencies compare; a currency with\nno INR rate is not valued and ranks last. Each lot carries its price\ndate and whether that price is stale. Holdings with no stored price or\nno open lots are listed under `skipped_holdings`, never guessed.\nForeign short-term gains use your slab; pass `stcg_rate_percent`\n(e.g. \"30\") only to override it.\n\n`limit` 1-200 caps the returned candidates (candidate_count is the\ntotal).",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -2823,6 +2823,41 @@
       },
       "meta": null,
       "name": "list_spending_transactions",
+      "output_schema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "tags": [],
+      "title": null
+    },
+    {
+      "annotations": null,
+      "description": "List the capital losses recorded as brought forward into a financial year.\n\nThese come from the owner's filed return (ITR Schedule CFL) and are applied by\n`get_tax_summary` after the current year's set-off, oldest first, when the tax\nprofile's `apply_carry_forward` is on. `fy` is a label such as \"2026-27\" and defaults\nto the current one.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "fy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "workspace_id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "workspace_id"
+        ],
+        "type": "object"
+      },
+      "meta": null,
+      "name": "list_tax_loss_carry_forward",
       "output_schema": {
         "additionalProperties": true,
         "type": "object"
@@ -3729,6 +3764,65 @@
       },
       "meta": null,
       "name": "set_instrument_price",
+      "output_schema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "tags": [],
+      "title": null
+    },
+    {
+      "annotations": null,
+      "description": "Record a capital loss brought forward into `applies_to_fy` from `arising_fy`.\n\nAn upsert on (applies_to_fy, arising_fy, term), so repeating a call is harmless:\nthe result's `outcome` is `created`, `updated` or `unchanged`. `amount_inr` is a\ndecimal string above 0; `arising_fy` must be before `applies_to_fy`; the source of\ntruth is the owner's filed return (Schedule CFL), which the app cannot check.\nWith `dry_run` nothing is written: `status` is `dry_run` and `outcome` is\n`would_create`, `would_update`, `unchanged` or `invalid`.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "amount_inr": {
+            "type": "string"
+          },
+          "applies_to_fy": {
+            "type": "string"
+          },
+          "arising_fy": {
+            "type": "string"
+          },
+          "dry_run": {
+            "default": false,
+            "type": "boolean"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "term": {
+            "enum": [
+              "short_term",
+              "long_term"
+            ],
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "applies_to_fy",
+          "arising_fy",
+          "term",
+          "amount_inr"
+        ],
+        "type": "object"
+      },
+      "meta": null,
+      "name": "set_tax_loss_carry_forward",
       "output_schema": {
         "additionalProperties": true,
         "type": "object"

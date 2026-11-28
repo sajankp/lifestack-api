@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from app.core.database import postgres
 from app.investing.schemas import PerformanceHistoryPoint, PerformanceHistoryResponse
 from app.platform.models import Workspace
-from app.spending.schemas import SpendPacingResponse
+from app.spending.schemas import MonthBudgetStatus, SpendPacingResponse
 from app.spending.service import BudgetService
 from app.summaries.models import MonthlySummary
 from app.summaries.repository import MonthlySummaryRepository
@@ -198,6 +198,7 @@ async def test_compose_range_date_bounds():
     # Mock execute calls
     result_mock = MagicMock()
     result_mock.scalars.return_value.all.return_value = []
+    result_mock.scalars.return_value.first.return_value = None
     result_mock.scalar_one_or_none.return_value = None
     result_mock.all.return_value = []
     session.execute.return_value = result_mock
@@ -407,6 +408,20 @@ async def test_monthly_summary_update_method():
     assert updated.regenerated_at is not None
 
 
+def _budget_status(*, covered_limit: str, covered_spend: str) -> MonthBudgetStatus:
+    limit, spent = Decimal(covered_limit), Decimal(covered_spend)
+    return MonthBudgetStatus(
+        month="2025-01",
+        as_of=date(2025, 1, 31),
+        covered_limit=limit,
+        covered_spend=spent,
+        uncovered_spend=Decimal("0"),
+        used_pct=float(spent / limit * 100) if limit > 0 else None,
+        breached_count=0,
+        total_spend=spent,
+    )
+
+
 @pytest.mark.asyncio
 async def test_spend_pacing_edge_cases_past_future_zero_budget():
     """Verify SpendPacingService edge cases: past month (100% elapsed),
@@ -422,23 +437,21 @@ async def test_spend_pacing_edge_cases_past_future_zero_budget():
     # 1. Past month: 2025-01 (days_elapsed == days_in_month, days_remaining == 0)
     past_month = date(2025, 1, 1)
 
-    # Mock SQL executions
-    # execute calls:
-    # 1. actual_spend sum -> 500
-    # 2. fixed_spend sum -> 200
-    # 3. currency_code -> "USD"
-    # 4. total_budget sum -> 1000
-    # 5. budgets query -> empty list
+    # The budget side comes from get_month_budget_status (spec-115); this test only
+    # exercises the date maths, so stub it. SQL executions that remain, in order:
+    # 1. actual_spend sum -> 500, 2. fixed_spend sum -> 200, 3. currency_code -> "USD",
+    # then the category breakdown queries (empty).
+    service.get_month_budget_status = AsyncMock(
+        return_value=_budget_status(covered_limit="1000", covered_spend="500")
+    )
     exec_count = 0
 
     def mock_exec(*args, **kwargs):
         nonlocal exec_count
         exec_count += 1
         mock_result = MagicMock()
-        if exec_count in (1, 2, 4):
-            mock_result.scalar_one.return_value = (
-                500 if exec_count == 1 else (200 if exec_count == 2 else 1000)
-            )
+        if exec_count in (1, 2):
+            mock_result.scalar_one.return_value = 500 if exec_count == 1 else 200
         elif exec_count == 3:
             mock_result.scalar_one_or_none.return_value = "USD"
         else:
@@ -463,7 +476,7 @@ async def test_spend_pacing_edge_cases_past_future_zero_budget():
     assert res_future.days_remaining == 31
     assert res_future.month_progress_pct == 0.0
 
-    # 3. Zero budget: total_budget == 0
+    # 3. Zero budget: no covered limit
     exec_count = 0
 
     def mock_exec_zero_budget(*args, **kwargs):
@@ -474,13 +487,14 @@ async def test_spend_pacing_edge_cases_past_future_zero_budget():
             mock_result.scalar_one.return_value = 0
         elif exec_count == 3:
             mock_result.scalar_one_or_none.return_value = "USD"
-        elif exec_count == 4:
-            mock_result.scalar_one.return_value = 0  # 0 budget
         else:
             mock_result.scalars.return_value.all.return_value = []
         return mock_result
 
     session.execute.side_effect = AsyncMock(side_effect=mock_exec_zero_budget)
+    service.get_month_budget_status = AsyncMock(
+        return_value=_budget_status(covered_limit="0", covered_spend="0")
+    )
     res_zero = await service.get_spend_pacing(workspace_id=1, target_month=past_month)
     assert res_zero.total_budget is None
     assert res_zero.budget_consumed_pct is None

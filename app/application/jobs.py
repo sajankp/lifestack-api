@@ -21,8 +21,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.company_identity_merge import merge_company_identities
-from app.application.insights import generate_workspace_insights
+from app.application.insights import _resolve_primary_user_id, generate_workspace_insights
 from app.application.reference_data_loader import load_reference_securities
+from app.application.weekly_wealth import build_weekly_wealth_body
 from app.application.workflows import (
     MorningBriefingWorkflow,
     build_job_failure_digest_email,
@@ -68,11 +69,19 @@ from app.core.constants import (
     ADVISORY_LOCK_SESSION_CLEANUP,
     ADVISORY_LOCK_TODO_REMINDER,
     ADVISORY_LOCK_WEEKLY_SUMMARY,
+    ADVISORY_LOCK_WEEKLY_WEALTH_PUSH,
 )
 from app.core.database import postgres
 from app.core.job_failures import record_job_failure, resolve_job_failures
 from app.core.retry import TRANSIENT_JOB_EXCEPTIONS, RetryPolicy, retry_async
-from app.finance.repository import AccountRepository, FinanceSettingRepository, FxRateRepository
+from app.finance.period_change import PeriodChangeService, resolve_period_window
+from app.finance.repository import (
+    AccountRepository,
+    FinanceSettingRepository,
+    FxRateRepository,
+    NetWorthSnapshotRepository,
+    PeriodChangeRepository,
+)
 from app.health.measurements.service import MeasurementService
 from app.health.repository import (
     MedicationEventRepository,
@@ -88,8 +97,13 @@ from app.investing.repository import (
     HoldingPriceRepository,
     HoldingRepository,
     InstrumentRepository,
+    InvestingOrderRepository,
+    LotRepository,
     PortfolioSnapshotRepository,
+    ReferenceSecurityRepository,
 )
+from app.investing.tax_service import TaxService
+from app.investing.tax_whatif_service import TaxWhatIfService
 from app.notifications.email import send_email
 from app.notifications.repository import NotificationRepository
 from app.notifications.service import NotificationService
@@ -1501,10 +1515,10 @@ _BRIEFING_SEVERITY_RANK = {"critical": 0, "warning": 1, "info": 2}
 
 async def morning_briefing_job(workspace_id: int | None = None) -> None:
     """Cron-triggered job that composes each workspace's morning briefing
-    (spec-067) and, if not ``all_clear``, writes ONE ``Notification``
-    (category="briefing", severity = the briefing's most severe line, body =
-    its top 3 line texts). All-clear workspaces get nothing — calm by
-    default. Push delivery for this category defaults ON for users with an
+    (spec-067) and, if at least one line is actionable (spec-115), writes ONE
+    ``Notification`` (category="briefing", severity = the most severe
+    actionable line, body = the top 3 actionable line texts). Info-only and
+    all-clear workspaces get nothing — calm by default. Push delivery for this category defaults ON for users with an
     active push subscription even absent an explicit preference row (see
     ``NotificationService.notify``'s "briefing" special case)."""
 
@@ -1569,17 +1583,32 @@ async def morning_briefing_job(workspace_id: int | None = None) -> None:
                 MeasurementService.from_session(session),
             ),
             user_repo=UserRepository(session),
+            tax_whatif_service=TaxWhatIfService(
+                TaxService(
+                    session=session,
+                    order_repository=InvestingOrderRepository(session),
+                    reference_repository=ReferenceSecurityRepository(session),
+                    account_repository=account_repo,
+                    instrument_repository=instrument_repo,
+                    fx_rate_repository=fx_rate_repo,
+                ),
+                holding_repo,
+                LotRepository(session),
+                holding_price_repo,
+            ),
         )
 
         briefing = await workflow.get_briefing(workspace.id, user_id)
-        if briefing.all_clear:
+        actionable_lines = [line for line in briefing.lines if line.actionable]
+        if not actionable_lines:
+            logger.info("morning_briefing_skipped_nothing_actionable", workspace_id=workspace.id)
             return
 
         top_severity = min(
-            (line.severity for line in briefing.lines),
+            (line.severity for line in actionable_lines),
             key=lambda severity: _BRIEFING_SEVERITY_RANK.get(severity, 3),
         )
-        body = " · ".join(line.text for line in briefing.lines[:3])
+        body = " · ".join(line.text for line in actionable_lines[:3])
         await notification_service.notify(
             workspace_id=workspace.id,
             user_id=user_id,
@@ -1593,6 +1622,55 @@ async def morning_briefing_job(workspace_id: int | None = None) -> None:
     await run_workspace_job(
         job_name="morning_briefing_job",
         lock_key=MORNING_BRIEFING_LOCK_KEY,
+        process_workspace=_process_workspace,
+        workspace_id=workspace_id,
+    )
+
+
+# Advisory lock key — see app.core.constants for the full registry
+WEEKLY_WEALTH_LOCK_KEY = ADVISORY_LOCK_WEEKLY_WEALTH_PUSH
+
+
+async def weekly_wealth_push_job(workspace_id: int | None = None) -> None:
+    """Cron-triggered Saturday-morning push (spec-115 §2.5): one ``weekly_wealth`` notification
+    per workspace with the week's net-worth and investment change, new money split out.
+
+    Runs Friday 23:50 UTC (= Saturday 05:20 IST), after the 23:15 snapshot and 23:45 briefing.
+    Nothing is written when the change is ``unavailable``. Push defaults ON for users with an
+    active subscription (``NotificationService.notify``); the owner can switch the category off
+    on the Notifications page.
+    """
+
+    async def _process_workspace(session: AsyncSession, workspace: Workspace) -> None:
+        if workspace.id is None:
+            return
+        user_id = await _resolve_primary_user_id(session, workspace.id)
+        if user_id is None:
+            logger.warning("weekly_wealth_push_no_members", workspace_id=workspace.id)
+            return
+        user = await UserRepository(session).get_by_id(user_id)
+        start, end = resolve_period_window(period="week", tz_name=user.timezone if user else None)
+        change = await PeriodChangeService(
+            NetWorthSnapshotRepository(session),
+            PeriodChangeRepository(session),
+            FxRateRepository(session),
+        ).get_change(workspace.id, start, end)
+        if change.status == "unavailable":
+            logger.info("weekly_wealth_push_skipped_unavailable", workspace_id=workspace.id)
+            return
+        await NotificationService(NotificationRepository(session)).notify(
+            workspace_id=workspace.id,
+            user_id=user_id,
+            category="weekly_wealth",
+            severity="info",
+            title="Your week",
+            body=build_weekly_wealth_body(change),
+            module="finance",
+        )
+
+    await run_workspace_job(
+        job_name="weekly_wealth_push_job",
+        lock_key=WEEKLY_WEALTH_LOCK_KEY,
         process_workspace=_process_workspace,
         workspace_id=workspace_id,
     )

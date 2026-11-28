@@ -4,6 +4,7 @@
 **Status:** Implemented (api#140, web#93, merged 2026-07-08)
 **Scope:** multi-repo, user-facing — `lifestack-api` (composed read endpoint + push job) and `lifestack-web` (briefing surface on the Dashboard). Two PRs, api first.
 **Depends on:** spec-058 (dashboard insights), spec-052 (web push), spec-065 (net-worth snapshots), spec-064 (category-group budgets), weekly summaries (spec-016 lineage), budget guardrails. Product direction: `docs/product/PRODUCT_STRATEGY_AND_ROADMAP.md` §1 (Flagship Future Workflow — this briefing is its deterministic, finance-and-tasks v1) and §4 Immediate Focus item 6 — owner-accepted (see the roadmap's 2026-07-08 changelog entry).
+**Superseded in part by spec-115:** the briefing now marks each line `actionable` (overdue/due-today todos, doses, budget guardrails, recurring items due, imports awaiting review). `all_clear` means *no actionable line*; the push and notification are written only when one exists, and their body uses actionable lines only. Info lines (portfolio move, weekly summary ready, insights) are still returned for the Today page. Budget guardrail lines now cover category *and* group budgets (one `MonthBudgetStatus`).
 
 ---
 

@@ -3,6 +3,7 @@
 **Created:** 2026-07-04
 **Status:** Implemented (api#107, merged 2026-07-04)
 **Depends on:** none for Phase 1 (push delivery is additive-for-free if Task 10/spec-052 has merged by the time this ships — see "Interplay with push" below)
+**Superseded in part by spec-115:** the week-over-week spending-spike detector (`_detect_spending_anomalies`) is off by default (`INSIGHT_SPENDING_ANOMALY_ENABLED=False`). The budget-pace and recurring-candidate detectors are unchanged, and their briefing lines are non-actionable. Stored spike notifications stay in the bell history.
 
 ---
 

@@ -32,6 +32,7 @@ from app.application.jobs import (
     session_cleanup_job,
     todo_reminder_job,
     weekly_summary_job,
+    weekly_wealth_push_job,
 )
 from app.auth.oauth import router as oauth_router
 from app.auth.router import router as auth_router
@@ -160,12 +161,13 @@ def _register_scheduled_jobs():
         hours=settings.BUDGET_GUARDRAILS_INTERVAL_HOURS,
         idempotent=True,
     )
-    register_interval_job(
-        kpi_guardrails_job,
-        job_id="kpi_guardrails",
-        hours=settings.BUDGET_GUARDRAILS_INTERVAL_HOURS,
-        idempotent=True,
-    )
+    if settings.KPI_GUARDRAILS_ENABLED:
+        register_interval_job(
+            kpi_guardrails_job,
+            job_id="kpi_guardrails",
+            hours=settings.BUDGET_GUARDRAILS_INTERVAL_HOURS,
+            idempotent=True,
+        )
     # spec-089: deterministic IST-morning window (03:00-05:30 IST =
     # 21:30-00:00 UTC), fixed (no jitter), ordered by real data
     # dependencies -- not the calendar order above. Jitter was removed
@@ -279,6 +281,19 @@ def _register_scheduled_jobs():
         hour_utc=settings.BRIEFING_JOB_HOUR_UTC,
         minute_utc=settings.BRIEFING_JOB_MINUTE_UTC,
     )
+    if settings.WEEKLY_WEALTH_PUSH_ENABLED:
+        # spec-115 §2.5: Friday 23:50 UTC is Saturday 05:20 IST: after the 23:15 snapshot and the
+        # 23:45 briefing, before the 00:00 failure digest.
+        scheduler.add_job(
+            weekly_wealth_push_job,
+            "cron",
+            day_of_week=settings.WEEKLY_WEALTH_PUSH_DOW_UTC,
+            hour=settings.WEEKLY_WEALTH_PUSH_HOUR_UTC,
+            minute=settings.WEEKLY_WEALTH_PUSH_MINUTE_UTC,
+            id="weekly_wealth_push",
+            replace_existing=True,
+            timezone="UTC",
+        )
     # spec-089 supersedes spec-088's original 04:30 UTC digest/heartbeat
     # times (sized around the old 02:00-07:00 UTC cluster): the whole
     # chain above now finishes by 23:45 UTC, so digest/heartbeat move

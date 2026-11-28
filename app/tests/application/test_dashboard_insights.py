@@ -1,11 +1,13 @@
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import select
 
 from app.application.insights import generate_workspace_insights
 from app.auth.models import User
+from app.config import Settings, settings
 from app.core.database import postgres
 from app.notifications.models import Notification
 from app.platform.models import Workspace, WorkspaceMembership
@@ -15,6 +17,12 @@ from app.spending.models import (
     SpendingCategory,
     SpendingTransaction,
 )
+
+
+@pytest.fixture(autouse=True)
+def _anomaly_detector_on(monkeypatch):
+    """spec-115 turned the spike detector off by default; the detector tests exercise it on."""
+    monkeypatch.setattr(settings, "INSIGHT_SPENDING_ANOMALY_ENABLED", True)
 
 
 async def _seed_workspace(session, workspace_id: int, user_id: int, name: str) -> None:
@@ -353,3 +361,35 @@ async def test_generate_workspace_insights_is_idempotent_across_all_detectors(
                 "spending_budget_pace",
                 "spending_category_recurring",
             }
+
+
+def test_spending_anomaly_detector_is_off_by_default():
+    assert Settings.model_fields["INSIGHT_SPENDING_ANOMALY_ENABLED"].default is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("enabled", "calls"), [(False, 0), (True, 1)])
+async def test_spending_anomaly_detector_follows_the_setting(
+    override_database_url, monkeypatch, enabled, calls
+):
+    workspace_id, user_id = 970 + calls, 70 + calls
+    monkeypatch.setattr(settings, "INSIGHT_SPENDING_ANOMALY_ENABLED", enabled)
+    async with postgres.async_session_maker() as session:
+        await _seed_workspace(session, workspace_id, user_id, f"AnomalyFlag{calls}")
+        await session.commit()
+
+    with (
+        patch("app.application.insights._detect_spending_anomalies", AsyncMock()) as anomalies,
+        patch("app.application.insights._detect_budget_pace", AsyncMock()) as pace,
+        patch("app.application.insights._detect_recurring_candidates", AsyncMock()) as recurring,
+    ):
+        async with postgres.async_session_maker() as session:
+            workspace = (
+                await session.execute(select(Workspace).where(Workspace.id == workspace_id))
+            ).scalar_one()
+            await generate_workspace_insights(session, workspace, today=date(2026, 6, 20))
+
+    assert anomalies.await_count == calls
+    # The other detectors are unchanged either way.
+    assert pace.await_count == 1
+    assert recurring.await_count == 1

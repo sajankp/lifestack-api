@@ -20,15 +20,42 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.finance.models import Account
 from app.investing.models import Holding, HoldingPrice
 from app.investing.repository import HoldingPriceRepository, HoldingRepository, LotRepository
-from app.investing.tax.engine import REPORTING_CURRENCY, sale_month_key, specified_fx_date
+from app.investing.tax.dates import (
+    LRS_WINDOW_DAYS,
+    AdvanceTaxDue,
+    ForeignTrade,
+    LockInEnd,
+    LongTermDate,
+    LrsMark,
+    advance_tax_dates,
+    advance_tax_due,
+    lock_in_end_dates,
+    long_term_dates,
+    lrs_repatriation_marks,
+)
+from app.investing.tax.engine import (
+    REPORTING_CURRENCY,
+    TaxEstimate,
+    sale_month_key,
+    specified_fx_date,
+)
 from app.investing.tax.fy import fy_label_for_date
+from app.investing.tax.opportunities import (
+    DEFAULT_WAIT_WINDOW_DAYS,
+    ExemptionPlan,
+    WaitCandidate,
+    exemption_headroom,
+    wait_for_long_term,
+)
+from app.investing.tax.regime import RegimeType
+from app.investing.tax.set_off import CarryForwardRow
 from app.investing.tax.simulation import (
     HarvestCandidate,
     HoldingSnapshot,
@@ -218,6 +245,65 @@ class HarvestReport:
     missing_fx_currencies: list[str]
     holdings_considered: int
     warnings: list[str] = field(default_factory=list)
+    baseline_status: str = "success"
+    """Status of the year's realised-gains estimate the savings are valued against."""
+
+
+@dataclass
+class TaxPosition:
+    """The year so far, computed once per request and shared by harvest and opportunities."""
+
+    tz: ZoneInfo
+    now: datetime
+    today: date
+    profile: TaxProfile
+    contexts: list[HoldingContext]
+    by_id: dict[int, HoldingContext]
+    prices: dict[int, PriceInfo]
+    fx: dict[str, FxInfo]
+    fy_label: str
+    baseline: TaxEstimate | None
+    """None when the caller did not ask for the year's estimate (the cheap, no-replay path)."""
+    baseline_ok: bool
+    realised_buckets: dict[tuple[RegimeType, str], Decimal]
+    carry_forward: list[CarryForwardRow]
+
+    @property
+    def baseline_status(self) -> str:
+        return self.baseline.status if self.baseline is not None else "not_computed"
+
+
+@dataclass
+class OpportunitiesReport:
+    """ "Ways to pay less": the three kinds of saving, valued on one shared year position."""
+
+    as_of: date
+    timezone: str
+    fy_label: str
+    baseline_status: str
+    harvest: list[HarvestRow]
+    waits: list[tuple[WaitCandidate, HoldingContext]]
+    exemption: ExemptionPlan | None
+    exemption_contexts: dict[int, HoldingContext]
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TaxDatesReport:
+    """Upcoming tax dates, each an estimate on the data the app holds."""
+
+    as_of: date
+    timezone: str
+    fy_label: str
+    baseline_status: str
+    total_tax_inr: Decimal | None
+    horizon_days: int
+    advance: list[AdvanceTaxDue]
+    lrs: list[tuple[LrsMark, str]]
+    """Each mark with the name of the account it was sold in."""
+    long_term: list[LongTermDate]
+    lock_in: list[LockInEnd]
+    warnings: list[str] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #
@@ -336,6 +422,11 @@ class TaxWhatIfService:
         regimes = await self.tax_service.regimes_for_holdings(
             workspace_id, profile, holdings, accounts
         )
+        # Lock-in is an instrument setting (spec-113 §5.5); the workspace copy shadows the global row.
+        instruments = await self.tax_service.instrument_repository.get_by_symbols(
+            workspace_id, sorted({h.symbol.upper() for h in holdings})
+        )
+        lock_in_by_symbol = {i.symbol.upper(): i.lock_in_months for i in instruments.values()}
         contexts: list[HoldingContext] = []
         for holding in holdings:
             assert holding.id is not None
@@ -364,6 +455,7 @@ class TaxWhatIfService:
                         regime=regime_spec.key,
                         regime_source=source,
                         lots=lots,
+                        lock_in_months=lock_in_by_symbol.get(holding.symbol.upper()),
                     ),
                     regime_detail=detail,
                     lots_quantity=sum((lot.quantity for lot in lots), Decimal("0")),
@@ -481,15 +573,25 @@ class TaxWhatIfService:
         account_id: str | None,
         qty: Decimal,
         sale_date: datetime,
-        sale_price: Decimal,
+        sale_price: Decimal | None,
         sell_fees: Decimal,
         timezone_name: str | None,
         now: datetime | None = None,
     ) -> SimulationOutcome:
+        """``sale_price`` None means the holding's latest stored price (REST only; MCP passes one)."""
         tz = resolve_zone(timezone_name)
         now = now or datetime.now(UTC)
         today = local_today(tz, now)
         holding = await self.resolve_holding(workspace_id, holding_ref, account_id)
+        if sale_price is None:
+            stored = await self._prices(workspace_id, [holding.id], today)
+            latest = stored.get(holding.id)
+            if latest is None:
+                raise WhatIfError(
+                    "price_required",
+                    "No stored price for this holding; pass price.",
+                )
+            sale_price = latest.unit_price
         profile = await self.tax_service.load_profile(workspace_id)
         [context] = await self._contexts(workspace_id, [holding], profile, tz)
 
@@ -499,6 +601,7 @@ class TaxWhatIfService:
         # exactly the gains the real estimate shows.
         baseline = await self.tax_service.compute(workspace_id, fy=fy_label)
         realised = baseline.lots if baseline.status == "success" else []
+        carry_forward = await self.tax_service.carry_forward_rows(workspace_id, fy_label)
 
         currency = context.snapshot.currency
         pairs = {(sale_month_key(sale_date.date()), currency)}
@@ -514,6 +617,7 @@ class TaxWhatIfService:
             app_fx_rates=app_fx,
             sell_fees=sell_fees,
             realised_lots=realised,
+            carry_forward_rows=carry_forward,
         )
         warnings = list(context.warnings)
         if baseline.status != "success":
@@ -560,14 +664,22 @@ class TaxWhatIfService:
 
     # ------------------------------------------------------- harvest
 
-    async def harvest(
+    async def _position(
         self,
         workspace_id: int,
-        *,
-        stcg_rate_percent: Decimal | None,
         timezone_name: str | None,
-        now: datetime | None = None,
-    ) -> HarvestReport:
+        now: datetime | None,
+        *,
+        full: bool = True,
+        baseline: bool = True,
+    ) -> TaxPosition:
+        """Everything a what-if needs about the year so far, computed ONCE per request.
+
+        One FIFO replay (the same computation ``get_tax_summary`` uses) gives the realised
+        buckets; every candidate is then priced by the pure engine, never by a replay of its own:
+        the prod VM has 1 GB. ``full=False`` skips prices and FX, and ``baseline=False`` skips the
+        replay: the cheap path for callers (the briefing) that only need lots and dates.
+        """
         tz = resolve_zone(timezone_name)
         now = now or datetime.now(UTC)
         today = local_today(tz, now)
@@ -581,8 +693,191 @@ class TaxWhatIfService:
         )
         contexts = await self._contexts(workspace_id, list(holdings), profile, tz)
         by_id = {c.snapshot.holding_id: c for c in contexts}
-        prices = await self._prices(workspace_id, list(by_id), today)
-        fx = await self._market_fx({c.snapshot.currency for c in contexts}, now)
+        prices = await self._prices(workspace_id, list(by_id), today) if full else {}
+        fx = await self._market_fx({c.snapshot.currency for c in contexts}, now) if full else {}
+        fy_label = fy_label_for_date(today)
+        estimate = await self.tax_service.compute(workspace_id, fy=fy_label) if baseline else None
+        realised_buckets = (
+            {
+                (RegimeType(key.split(":", 1)[0]), key.split(":", 1)[1]): bucket.gain_inr
+                for key, bucket in estimate.buckets.items()
+            }
+            if estimate is not None
+            else {}
+        )
+        return TaxPosition(
+            tz=tz,
+            now=now,
+            today=today,
+            profile=profile,
+            contexts=contexts,
+            by_id=by_id,
+            prices=prices,
+            fx=fx,
+            fy_label=fy_label,
+            baseline=estimate,
+            baseline_ok=estimate is not None and estimate.status == "success",
+            realised_buckets=realised_buckets,
+            carry_forward=(
+                await self.tax_service.carry_forward_rows(workspace_id, fy_label)
+                if estimate is not None
+                else []
+            ),
+        )
+
+    async def harvest(
+        self,
+        workspace_id: int,
+        *,
+        stcg_rate_percent: Decimal | None,
+        timezone_name: str | None,
+        now: datetime | None = None,
+    ) -> HarvestReport:
+        pos = await self._position(workspace_id, timezone_name, now)
+        return self._harvest_from(pos, stcg_rate_percent=stcg_rate_percent)
+
+    async def opportunities(
+        self,
+        workspace_id: int,
+        *,
+        limit: int,
+        timezone_name: str | None,
+        now: datetime | None = None,
+    ) -> OpportunitiesReport:
+        """Harvest, wait-for-long-term and use-the-exemption, from ONE year position."""
+        pos = await self._position(workspace_id, timezone_name, now)
+        harvest = self._harvest_from(pos, stcg_rate_percent=None)
+        rows = [r for r in harvest.rows if (r.candidate.saves_now_inr or Decimal("0")) > 0]
+
+        priced = [
+            c for c in pos.contexts if c.snapshot.lots and c.snapshot.holding_id in pos.prices
+        ]
+        snapshots = [c.snapshot for c in priced]
+        unit_prices = {hid: p.unit_price for hid, p in pos.prices.items()}
+        fx_rates = {code: info.rate for code, info in pos.fx.items()}
+        as_of = day_start(pos.today, pos.tz)
+        common = {
+            "as_of": as_of,
+            "fx_rates": fx_rates,
+            "realised_buckets": pos.realised_buckets,
+            "profile": pos.profile,
+            "carry_forward_rows": pos.carry_forward,
+            "baseline_available": pos.baseline_ok,
+        }
+        waits = wait_for_long_term(
+            snapshots, unit_prices, window_days=DEFAULT_WAIT_WINDOW_DAYS, **common
+        )
+        plan = exemption_headroom(snapshots, unit_prices, **common)
+
+        by_id = {c.snapshot.holding_id: c for c in priced}
+        warnings = [w for w in harvest.warnings if "could not be computed" not in w]
+        if not pos.baseline_ok:
+            warnings.insert(
+                0,
+                f"The {pos.fy_label} realised gains could not be computed "
+                f"({pos.baseline_status}), so no savings are shown.",
+            )
+        return OpportunitiesReport(
+            as_of=pos.today,
+            timezone=str(pos.tz),
+            fy_label=pos.fy_label,
+            baseline_status=pos.baseline_status,
+            harvest=rows[:limit],
+            waits=[(w, by_id[w.holding_id]) for w in waits[:limit]],
+            exemption=plan,
+            exemption_contexts=by_id,
+            warnings=warnings,
+        )
+
+    async def tax_dates(
+        self,
+        workspace_id: int,
+        *,
+        horizon_days: int,
+        timezone_name: str | None,
+        now: datetime | None = None,
+        advance_within_days: int | None = None,
+    ) -> TaxDatesReport:
+        """Advance tax, LRS 180-day marks, long-term dates and ELSS unlocks.
+
+        Needs lots and orders only; prices and FX are never loaded. The year's estimate (the one
+        FIFO replay) is computed only if an advance-tax instalment is in range: all upcoming ones
+        by default, or those within ``advance_within_days`` (the briefing passes 7, so on most
+        mornings no replay runs).
+        """
+        tz = resolve_zone(timezone_name)
+        today = local_today(tz, now or datetime.now(UTC))
+        due_dates = [
+            d
+            for d in advance_tax_dates(fy_label_for_date(today), as_of=today)
+            if advance_within_days is None or (d - today).days <= advance_within_days
+        ]
+        pos = await self._position(
+            workspace_id, timezone_name, now, full=False, baseline=bool(due_dates)
+        )
+        snapshots = [c.snapshot for c in pos.contexts if c.snapshot.lots]
+        total_tax = pos.baseline.total_tax_inr if pos.baseline_ok else None
+        advance = (
+            [
+                d
+                for d in advance_tax_due(total_tax, pos.fy_label, as_of=pos.today)
+                if d.due_on in due_dates
+            ]
+            if total_tax is not None
+            else []
+        )
+
+        # Foreign sales still inside their 180 days, and the purchases that may reinvest them.
+        orders = await self.tax_service.order_repository.list_foreign_since(
+            workspace_id, pos.now - timedelta(days=LRS_WINDOW_DAYS + 1)
+        )
+        trades = [
+            ForeignTrade(
+                account_id=o.account_id,
+                currency=o.currency,
+                on=_aware(o.occurred_at).astimezone(pos.tz).date(),
+                amount=o.gross_amount,
+                is_sale=o.order_type == "sell",
+            )
+            for o in orders
+            if o.order_type in {"buy", "sell"}
+        ]
+        marks = lrs_repatriation_marks(trades, as_of=pos.today)
+        accounts = (
+            await self.tax_service.account_repository.get_by_ids(
+                workspace_id, {m.account_id for m in marks}
+            )
+            if marks
+            else {}
+        )
+        lrs = [(m, accounts[m.account_id].name if m.account_id in accounts else "") for m in marks]
+
+        warnings: list[str] = []
+        if due_dates and not pos.baseline_ok:
+            warnings.append(
+                f"The {pos.fy_label} realised gains could not be computed "
+                f"({pos.baseline_status}), so advance tax is not shown."
+            )
+        return TaxDatesReport(
+            as_of=pos.today,
+            timezone=str(pos.tz),
+            fy_label=pos.fy_label,
+            baseline_status=pos.baseline_status,
+            total_tax_inr=total_tax,
+            horizon_days=horizon_days,
+            advance=advance,
+            lrs=lrs,
+            long_term=long_term_dates(snapshots, as_of=pos.today, horizon_days=horizon_days),
+            lock_in=lock_in_end_dates(snapshots, as_of=pos.today, horizon_days=horizon_days),
+            warnings=warnings,
+        )
+
+    def _harvest_from(
+        self, pos: TaxPosition, *, stcg_rate_percent: Decimal | None
+    ) -> HarvestReport:
+        tz, today, profile = pos.tz, pos.today, pos.profile
+        contexts, by_id, prices, fx = pos.contexts, pos.by_id, pos.prices, pos.fx
+        fy_label, baseline_ok = pos.fy_label, pos.baseline_ok
 
         skipped: list[dict[str, str]] = []
         eligible: list[HoldingSnapshot] = []
@@ -616,6 +911,10 @@ class TaxWhatIfService:
                 stcg_rate_percent / Decimal("100") if stcg_rate_percent is not None else None
             ),
             fx_rates={code: info.rate for code, info in fx.items()},
+            realised_buckets=pos.realised_buckets,
+            profile=profile,
+            carry_forward_rows=pos.carry_forward,
+            baseline_available=baseline_ok,
         )
 
         # Positions: the lot's FIFO rank within its holding.
@@ -642,6 +941,11 @@ class TaxWhatIfService:
             code for code in needed if code != REPORTING_CURRENCY and code not in fx
         )
         warnings: list[str] = []
+        if not baseline_ok:
+            warnings.append(
+                f"The {fy_label} realised gains could not be computed ({pos.baseline_status}), so no "
+                "tax saving is shown; lots are ranked by size of loss."
+            )
         stale = sorted({r.context.snapshot.symbol for r in rows if r.price.is_stale})
         if stale:
             warnings.append(
@@ -651,7 +955,7 @@ class TaxWhatIfService:
             warnings.append(
                 "No stored INR rate for "
                 + ", ".join(missing_fx)
-                + "; those lots' tax saved is shown in native currency only and ranked last."
+                + "; those lots are not valued (no INR figure) and ranked last."
             )
         return HarvestReport(
             as_of=today,
@@ -662,6 +966,7 @@ class TaxWhatIfService:
             missing_fx_currencies=missing_fx,
             holdings_considered=len(contexts),
             warnings=warnings,
+            baseline_status=pos.baseline_status,
         )
 
 
@@ -678,6 +983,8 @@ __all__ = [
     "HarvestRow",
     "HoldingContext",
     "LotListing",
+    "OpportunitiesReport",
+    "TaxDatesReport",
     "PriceInfo",
     "SimulationOutcome",
     "TaxWhatIfService",

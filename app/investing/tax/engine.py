@@ -28,12 +28,12 @@ from app.investing.tax.gains import (
     replay_fifo_lots,
 )
 from app.investing.tax.regime import FOREIGN_REGIME, INDIAN_REGIME, RegimeSpec, RegimeType
-from app.investing.tax.slab import (
-    SlabResolution,
-    capital_gains_tax,
-    compute_rebate,
-    derive_slab,
+from app.investing.tax.set_off import (
+    CarryForwardRow,
+    describe_set_off,
+    tax_from_buckets,
 )
+from app.investing.tax.slab import SlabResolution
 from app.investing.tax.tax_profile import FxRate, TaxProfile
 
 MONEY = Decimal("0.01")
@@ -60,6 +60,12 @@ class BucketResult:
     tax: Decimal = Decimal("0")
     sell_count: int = 0
     lot_count: int = 0
+    set_off_inr: Decimal = Decimal("0")
+    """Current-year losses from other buckets absorbed here (spec-114)."""
+    carry_forward_set_off_inr: Decimal = Decimal("0")
+    """Brought-forward losses absorbed here (spec-114)."""
+    taxable_inr: Decimal = Decimal("0")
+    """What the rate is applied to: gain after set-off, less the 112A exemption."""
 
     def as_dict(self) -> dict[str, str | int]:
         return {
@@ -74,6 +80,9 @@ class BucketResult:
             "tax": str(self.tax),
             "sell_count": self.sell_count,
             "lot_count": self.lot_count,
+            "set_off_inr": str(self.set_off_inr),
+            "carry_forward_set_off_inr": str(self.carry_forward_set_off_inr),
+            "taxable_inr": str(self.taxable_inr),
         }
 
 
@@ -97,6 +106,14 @@ class TaxEstimate:
     missing_fx_rates: list[dict[str, str]] = field(default_factory=list)
     """(month, currency) pairs that need an FX rate but have none."""
     message: str | None = None
+    unabsorbed_loss: dict[str, Decimal] = field(
+        default_factory=lambda: {"short_term": Decimal("0"), "long_term": Decimal("0")}
+    )
+    """Losses left after set-off, by term (spec-114). Never negative tax."""
+    set_off_steps: list[dict[str, str]] = field(default_factory=list)
+    carry_forward: dict[str, list[dict[str, str | None]]] = field(
+        default_factory=lambda: {"used": [], "remaining": [], "expired": []}
+    )
 
 
 def specified_fx_date(sale_date: date) -> date:
@@ -179,6 +196,7 @@ def compute_tax_estimate(
     regime_resolver,
     app_fx_rates: dict[tuple[str, str], Decimal] | None = None,
     realised_lots: Sequence[TaxLot] = (),
+    carry_forward_rows: Sequence[CarryForwardRow] = (),
 ) -> TaxEstimate:
     """Compute the capital gains tax estimate for one FY.
 
@@ -195,6 +213,9 @@ def compute_tax_estimate(
     They are copied (the engine writes ``gain_inr`` back onto lots) and
     only those sold inside ``fy_label`` count. The what-if simulator uses
     this to price a hypothetical sale on top of the gains already booked.
+
+    ``carry_forward_rows`` are the owner's recorded brought-forward losses for this FY (spec-114);
+    they are applied after current-year set-off, only when ``profile.apply_carry_forward``.
     """
     start, end = fy_bounds(fy_label)
     app_fx_rates = app_fx_rates or {}
@@ -349,50 +370,23 @@ def compute_tax_estimate(
     for key, bucket in buckets.items():
         bucket.sell_count = len(sells_by_bucket.get(key, set()))
 
-    # --- Resolve the slab ---
-    # The marginal rate applies to the short-term gain, but the *total income*
-    # that sets the band, the surcharge and the 87A rebate ceiling includes
-    # every capital gain, long-term included.
-    all_gains_inr = sum((b.gain_inr for b in buckets.values()), Decimal("0"))
-    slab = derive_slab(
-        other_income=profile.other_income,
-        capital_gains_income=all_gains_inr,
-        tax_regime=profile.tax_regime,
-        slab_override_pct=profile.slab_override_pct,
-        surcharge_override_pct=profile.surcharge_override_pct,
-        cess_pct=profile.cess_pct,
+    # --- Set-off, slab, exemption and tax (spec-114) ---
+    # Losses are set off across buckets, highest-taxed gain first; the slab, surcharge and 87A
+    # rebate see other income plus the gains that remain. All of it lives in the pure
+    # ``tax_from_buckets`` so the what-if tools price a sale with the identical rule.
+    computation = tax_from_buckets(
+        {key: bucket.gain_inr for key, bucket in buckets.items()},
+        profile,
+        carry_forward_rows,
     )
-    estimate.slab = slab
-
-    # --- Exemption and tax ---
+    estimate.slab = computation.slab
     for (regime_key, term), bucket in buckets.items():
-        regime_spec = REGIME_SPECS[regime_key]
-        if term == "long_term":
-            exemption = regime_spec.ltcg_exemption_inr
-            bucket.exemption_applied = (
-                min(exemption, bucket.gain_inr) if bucket.gain_inr > 0 else Decimal("0")
-            )
-            taxable = max(Decimal("0"), bucket.gain_inr - exemption)
-            bucket.tax = capital_gains_tax(
-                taxable,
-                rate=regime_spec.ltcg_rate_pct,
-                regime_cess=regime_spec.cess_pct,
-                slab=slab,
-            )
-        elif regime_spec.stcg_is_flat and regime_spec.stcg_flat_rate_pct is not None:
-            bucket.tax = capital_gains_tax(
-                bucket.gain_inr,
-                rate=regime_spec.stcg_flat_rate_pct,
-                regime_cess=regime_spec.cess_pct,
-                slab=slab,
-            )
-        else:
-            bucket.tax = capital_gains_tax(
-                bucket.gain_inr,
-                rate=slab.rate_pct,
-                regime_cess=regime_spec.cess_pct,
-                slab=slab,
-            )
+        result = computation.buckets[f"{regime_key}:{term}"]
+        bucket.set_off_inr = result.set_off_inr
+        bucket.carry_forward_set_off_inr = result.carry_forward_set_off_inr
+        bucket.taxable_inr = result.taxable_inr
+        bucket.exemption_applied = result.exemption_applied
+        bucket.tax = result.tax
 
     estimate.buckets = {
         f"{regime_key}:{term}": bucket for (regime_key, term), bucket in buckets.items()
@@ -400,14 +394,15 @@ def compute_tax_estimate(
     estimate.total_gain_inr = sum((b.gain_inr for b in buckets.values()), Decimal("0")).quantize(
         MONEY
     )
-    gross_tax = sum((b.tax for b in buckets.values()), Decimal("0")).quantize(MONEY)
-    rebate = compute_rebate(
-        gross_tax,
-        slab.total_income_considered,
-        tax_regime=profile.tax_regime,
-    )
-    estimate.total_tax_inr = (gross_tax - rebate).quantize(MONEY)
-    slab.rebate_amount = rebate
+    estimate.total_tax_inr = computation.total_tax_inr
+    estimate.unabsorbed_loss = dict(computation.unabsorbed_loss)
+    estimate.set_off_steps = [step.as_dict() for step in computation.set_off_steps]
+    estimate.carry_forward = {
+        "used": [u.as_dict() for u in computation.carry_forward_used],
+        "remaining": [u.as_dict() for u in computation.carry_forward_remaining],
+        "expired": [u.as_dict() for u in computation.expired_carry_forward],
+    }
+    rebate = computation.rebate_amount
     if rebate:
         estimate.assumptions.append(
             f"Section 87A rebate of ₹{rebate:,.0f} applied against the total "
@@ -419,7 +414,7 @@ def compute_tax_estimate(
         else Decimal("0")
     ).quantize(Decimal("0.01"))
     estimate.lots = all_lots
-    estimate.assumptions = _build_assumptions(estimate, buckets, fx_by_month)
+    estimate.assumptions = _build_assumptions(estimate, buckets, fx_by_month, computation)
     estimate.disclaimers = [
         "This is an estimate, not a filing-ready liability. Verify the slab, "
         "the Rule 115 FX rate and the regime with your CA before filing.",
@@ -433,6 +428,7 @@ def _build_assumptions(
     estimate: TaxEstimate,
     buckets: dict,
     fx_by_month: dict[str, FxRate],
+    computation,
 ) -> list[str]:
     lines: list[str] = []
     seen: set[str] = set()
@@ -482,5 +478,5 @@ def _build_assumptions(
             + ", ".join(f"{f.month} ({f.specified_date})" for f in estimated)
             + " — verify against SBI's published TT buying rate."
         )
-    lines.append("No prior-year losses applied.")
+    lines.extend(describe_set_off(computation))
     return lines

@@ -44,6 +44,12 @@ class ActivityFeedItem(BaseModel):
     quantity: str | None = None
     price_per_unit: str | None = None
 
+    # For transfers in the "All accounts" feed (one row per transfer): the received side. It differs
+    # from ``amount`` when FX or a fee applies. None for every other row, and for a single-account
+    # feed, which shows that account's own side only.
+    amount_in: str | None = None  # signed decimal string, e.g. "+9500.00"
+    currency_in: str | None = None
+
     # For cross-currency transfers
     fx_rate: str | None = None
     fx_display: str | None = None  # human-friendly, e.g. "95 INR/USD"

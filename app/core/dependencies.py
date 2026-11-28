@@ -22,6 +22,7 @@ from app.exports.repository import ExportRepository
 from app.exports.service import ExportService
 from app.finance.activity_service import ActivityFeedService
 from app.finance.lrs_service import LrsService
+from app.finance.period_change import PeriodChangeService
 from app.finance.repository import (
     AccountRepository,
     CapitalTransferRepository,
@@ -29,6 +30,7 @@ from app.finance.repository import (
     FinanceSettingRepository,
     FxRateRepository,
     NetWorthSnapshotRepository,
+    PeriodChangeRepository,
 )
 from app.finance.service import (
     AccountService,
@@ -75,6 +77,7 @@ from app.investing.service import (
     PortfolioReportService,
 )
 from app.investing.tax_service import TaxService
+from app.investing.tax_whatif_service import TaxWhatIfService
 from app.investing.theme_repository import (
     HoldingThemeTagRepository,
     LatestConstituentSnapshotRepository,
@@ -616,6 +619,15 @@ async def get_investing_lot_repo(
     return LotRepository(session)
 
 
+async def get_investing_tax_whatif_service(
+    tax_service: TaxService = Depends(get_investing_tax_service),
+    holding_repo: HoldingRepository = Depends(get_investing_holding_repo),
+    lot_repo: LotRepository = Depends(get_investing_lot_repo),
+    price_repo: HoldingPriceRepository = Depends(get_investing_holding_price_repo),
+) -> TaxWhatIfService:
+    return TaxWhatIfService(tax_service, holding_repo, lot_repo, price_repo)
+
+
 async def get_investing_corporate_action_repo(
     session: AsyncSession = Depends(get_db_session),
 ) -> CorporateActionRepository:
@@ -721,6 +733,16 @@ async def get_finance_net_worth_snapshot_repo(
     session: AsyncSession = Depends(get_db_session),
 ) -> NetWorthSnapshotRepository:
     return NetWorthSnapshotRepository(session)
+
+
+async def get_finance_period_change_service(
+    session: AsyncSession = Depends(get_db_session),
+) -> PeriodChangeService:
+    return PeriodChangeService(
+        NetWorthSnapshotRepository(session),
+        PeriodChangeRepository(session),
+        FxRateRepository(session),
+    )
 
 
 async def get_investing_return_metrics_service(
@@ -1006,6 +1028,7 @@ async def get_morning_briefing_workflow(
     weekly_summary_repo: WeeklySummaryRepository = Depends(get_weekly_summary_repo),
     finance_setting_repo: FinanceSettingRepository = Depends(get_finance_setting_repo),
     health_service: HealthService = Depends(get_health_service),
+    tax_whatif_service: TaxWhatIfService = Depends(get_investing_tax_whatif_service),
 ) -> MorningBriefingWorkflow:
     return MorningBriefingWorkflow(
         todo_service=todo_service,
@@ -1017,6 +1040,7 @@ async def get_morning_briefing_workflow(
         weekly_summary_repo=weekly_summary_repo,
         finance_setting_repo=finance_setting_repo,
         health_service=health_service,
+        tax_whatif_service=tax_whatif_service,
     )
 
 

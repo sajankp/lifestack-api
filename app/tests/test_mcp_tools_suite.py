@@ -117,6 +117,7 @@ async def test_mcp_tool_catalog_contains_all_expected_tools():
         "list_portfolio_reports",
         "list_recent_changes",
         "list_spending_transactions",
+        "list_tax_loss_carry_forward",
         "list_tax_lots",
         "list_todos",
         "list_transfers",
@@ -134,6 +135,7 @@ async def test_mcp_tool_catalog_contains_all_expected_tools():
         "set_holding_compliance",
         "set_holding_theme_tags",
         "set_instrument_price",
+        "set_tax_loss_carry_forward",
         "simulate_sale",
         "update_spending_transaction",
         "update_tax_profile",
@@ -144,7 +146,7 @@ async def test_mcp_tool_catalog_contains_all_expected_tools():
 
     missing = expected_tools - registered_tools
     assert not missing, f"Missing MCP tools from server: {missing}"
-    assert len(expected_tools) == 64
+    assert len(expected_tools) == 66
 
 
 @pytest.mark.anyio

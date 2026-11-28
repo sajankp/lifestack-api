@@ -260,7 +260,9 @@ async def test_weekly_summary_computes_budget_breached_for_categorized_spend(
                 category_id=category.id,
                 amount=Decimal("75.00"),
                 type="expense",
-                occurred_at=start_dt + timedelta(days=1),
+                # Last day of the week: budget fields are month-to-date as of the week end, so
+                # the spend must sit in the week end's month even when the week straddles two.
+                occurred_at=start_dt + timedelta(days=6, hours=1),
             )
         )
         await session.flush()
@@ -277,6 +279,118 @@ async def test_weekly_summary_computes_budget_breached_for_categorized_spend(
     assert summary.spending_summary["budgets_breached"] == 1
     assert summary.spending_summary["budget_utilization_pct"] == "150.0"
     assert summary.spending_summary["top_categories"][0]["amount"] == "75.00"
+
+
+async def _seed_budget_week(
+    client: AsyncClient,
+    username: str,
+    *,
+    budget: str,
+    week_start: date,
+    spend: list[tuple[date, str, bool]],
+):
+    """Generate the weekly summary for ``week_start`` over a $-budgeted category.
+
+    ``spend`` is (day, amount, budgeted_category). Unbudgeted spend goes to a second category.
+    """
+    creds = await _register_and_login(client, username)
+    async_session_maker = postgres.get_session_maker(postgres.engine)
+    async with async_session_maker() as session:
+        user = await UserRepository(session).get_by_username(creds["username"])
+        assert user is not None
+        workspaces = await WorkspaceRepository(session).list_user_workspaces(user.id)
+        workspace_id = workspaces[0].id
+        categories = (
+            (
+                await session.execute(
+                    select(SpendingCategory)
+                    .where(SpendingCategory.workspace_id == workspace_id)
+                    .order_by(SpendingCategory.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        budgeted, unbudgeted = categories[0], categories[1]
+        account = Account(
+            workspace_id=workspace_id,
+            name="Test Wallet",
+            account_type=AccountType.wallet,
+            default_currency_code="INR",
+        )
+        session.add(account)
+        await session.flush()
+        session.add(
+            SpendingBudget(
+                workspace_id=workspace_id,
+                category_id=budgeted.id,
+                amount=Decimal(budget),
+                start_month=week_start.replace(day=1),
+            )
+        )
+        for day, amount, is_budgeted in spend:
+            session.add(
+                SpendingTransaction(
+                    workspace_id=workspace_id,
+                    user_id=user.id,
+                    account_id=account.id,
+                    category_id=(budgeted if is_budgeted else unbudgeted).id,
+                    amount=Decimal(amount),
+                    type="expense",
+                    occurred_at=datetime.combine(day, datetime.min.time(), tzinfo=UTC)
+                    + timedelta(hours=12),
+                )
+            )
+        await session.flush()
+        service = WeeklySummaryService(
+            WeeklySummaryRepository(session),
+            session,
+            NotificationService(NotificationRepository(session)),
+        )
+        summary = await service.generate_for_workspace_week(workspace_id, user.id, week_start)
+        await session.commit()
+    return summary
+
+
+@pytest.mark.asyncio
+async def test_weekly_summary_week_spend_below_monthly_budget_is_not_breached(
+    client: AsyncClient,
+):
+    # Mon 15 Jun 2026: $300 spent in the week against a $1,000 *monthly* budget.
+    summary = await _seed_budget_week(
+        client,
+        "sumbudgetweek",
+        budget="1000.00",
+        week_start=date(2026, 6, 15),
+        spend=[(date(2026, 6, 16), "300.00", True)],
+    )
+    spending = summary.spending_summary
+    assert spending["budgets_breached"] == 0
+    assert spending["budget_utilization_pct"] == "30.0"
+    assert spending["budget_basis"] == "month_to_date"
+    assert spending["uncovered_expense"] == "0.00"
+
+
+@pytest.mark.asyncio
+async def test_weekly_summary_budget_fields_are_month_to_date(client: AsyncClient):
+    # $900 earlier in June + $300 this week + $50 outside any budget.
+    summary = await _seed_budget_week(
+        client,
+        "sumbudgetmtd",
+        budget="1000.00",
+        week_start=date(2026, 6, 15),
+        spend=[
+            (date(2026, 6, 2), "900.00", True),
+            (date(2026, 6, 16), "300.00", True),
+            (date(2026, 6, 17), "50.00", False),
+        ],
+    )
+    spending = summary.spending_summary
+    assert spending["budget_utilization_pct"] == "120.0"  # (900 + 300) / 1000, not 350 / 1000
+    assert spending["budgets_breached"] == 1
+    assert spending["uncovered_expense"] == "50.00"
+    # The week's own figures are still the week's.
+    assert spending["total_expense"] == "350.00"
 
 
 @pytest.mark.asyncio
