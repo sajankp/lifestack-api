@@ -1,7 +1,7 @@
 import calendar
 import uuid
 from collections.abc import Sequence
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -75,6 +75,8 @@ from app.spending.schemas import (
     KpiUpdate,
     LedgerEntry,
     LedgerResponse,
+    MonthBudgetLine,
+    MonthBudgetStatus,
     RecurringTransactionCreate,
     RecurringTransactionResponse,
     RecurringTransactionUpdate,
@@ -2250,8 +2252,14 @@ class BudgetService:
         return successor
 
     async def get_budget_performance(
-        self, workspace_id: int, from_month: date, to_month: date
+        self,
+        workspace_id: int,
+        from_month: date,
+        to_month: date,
+        as_of: date | None = None,
     ) -> BudgetPerformanceResponse:
+        """Per-category/group budget vs. actual. ``as_of`` caps spend at the end of that day
+        (month-to-date views); budgets still compare against the full monthly limit."""
         from_month = from_month.replace(day=1)
         to_month = to_month.replace(day=1)
         if from_month > to_month:
@@ -2264,6 +2272,8 @@ class BudgetService:
             end_dt = datetime(to_month.year + 1, 1, 1, tzinfo=UTC)
         else:
             end_dt = datetime(to_month.year, to_month.month + 1, 1, tzinfo=UTC)
+        if as_of is not None:
+            end_dt = min(end_dt, datetime.combine(as_of + timedelta(days=1), time.min, tzinfo=UTC))
 
         # Months in range
         months_in_range = []
@@ -2427,6 +2437,112 @@ class BudgetService:
                 total_actual=group_actual_total,
                 overall_utilization_pct=group_overall_utilization,
             ),
+        )
+
+    async def get_month_budget_status(
+        self, workspace_id: int, month: date, as_of: date | None = None
+    ) -> MonthBudgetStatus:
+        """The one budget rule (spec-115 §2.1): every consumer answers "am I on budget?" from here.
+
+        *Covered* spend is spend in a category that has its own budget or whose group has a group
+        budget. *Covered limit* is the sum of group budgets plus category budgets whose group has
+        no group budget, so a category budget inside a budgeted group is a sub-limit and is not
+        added twice. Spend elsewhere is reported as ``uncovered_spend`` and never inflates
+        ``used_pct``. ``as_of`` (default today) caps spend at that day for month-to-date views.
+        """
+        month_start = month.replace(day=1)
+        days_in_month = calendar.monthrange(month_start.year, month_start.month)[1]
+        month_end = date(month_start.year, month_start.month, days_in_month)
+        as_of = as_of or datetime.now(UTC).date()
+        if as_of < month_start:
+            days_elapsed = 0
+        elif as_of > month_end:
+            days_elapsed = days_in_month
+        else:
+            days_elapsed = as_of.day
+        days_remaining = max(1, days_in_month - days_elapsed + 1)
+
+        perf = await self.get_budget_performance(
+            workspace_id, month_start, month_start, as_of=as_of
+        )
+        cats, _ = await self.category_repo.get_all(workspace_id, limit=10000)
+        group_id_by_public: dict[uuid.UUID, int] = {}
+        if self.group_repo is not None:
+            groups, _ = await self.group_repo.get_all(workspace_id, limit=10000)
+            group_id_by_public = {g.public_id: g.id for g in groups}
+        cat_group_by_public = {c.public_id: c.category_group_id for c in cats}
+
+        budgeted_group_ids = {
+            group_id_by_public[item.category_group_id]
+            for item in perf.groups
+            if item.budget_amount is not None and item.category_group_id in group_id_by_public
+        }
+
+        covered_limit = Decimal("0")
+        covered_spend = Decimal("0")
+        total_spend = Decimal("0")
+        lines: list[MonthBudgetLine] = []
+
+        def _line(kind: str, item: BudgetPerformanceItem) -> MonthBudgetLine:
+            limit = item.budget_amount or Decimal("0")
+            spent = Decimal(str(item.actual_amount))
+            remaining = limit - spent
+            projected = (
+                (spent / Decimal(days_elapsed) * Decimal(days_in_month)).quantize(Decimal("0.01"))
+                if days_elapsed > 0
+                else spent
+            )
+            return MonthBudgetLine(
+                kind=kind,  # type: ignore[arg-type]
+                category_id=item.category_id,
+                category_name=item.category_name,
+                category_group_id=item.category_group_id,
+                category_group_name=item.category_group_name,
+                limit=limit,
+                spent=spent,
+                remaining=remaining,
+                used_pct=item.utilization_pct,
+                status=item.status,
+                daily_left=(max(Decimal("0"), remaining) / Decimal(days_remaining)).quantize(
+                    Decimal("0.01")
+                ),
+                projected_month_end=projected,
+            )
+
+        for item in perf.groups:
+            if item.budget_amount is None:
+                continue
+            covered_limit += item.budget_amount
+            lines.append(_line("group", item))
+
+        for item in perf.categories:
+            spent = Decimal(str(item.actual_amount))
+            total_spend += spent
+            group_id = cat_group_by_public.get(item.category_id)
+            in_budgeted_group = group_id is not None and group_id in budgeted_group_ids
+            if item.budget_amount is not None:
+                lines.append(_line("category", item))
+                if not in_budgeted_group:
+                    covered_limit += item.budget_amount
+            if item.budget_amount is not None or in_budgeted_group:
+                covered_spend += spent
+
+        lines.sort(
+            key=lambda line: (
+                -(line.used_pct if line.used_pct is not None else -1.0),
+                line.category_group_name or line.category_name or "",
+            )
+        )
+        return MonthBudgetStatus(
+            month=month_start.strftime("%Y-%m"),
+            as_of=as_of,
+            lines=lines,
+            covered_spend=covered_spend,
+            covered_limit=covered_limit,
+            uncovered_spend=total_spend - covered_spend,
+            used_pct=(float(covered_spend / covered_limit * 100) if covered_limit > 0 else None),
+            breached_count=sum(1 for line in lines if line.spent > line.limit),
+            total_spend=total_spend,
         )
 
     async def get_spend_pacing(

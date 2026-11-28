@@ -473,8 +473,11 @@ class BudgetPerformanceItem(BaseModel):
 
 
 class BudgetSpotlightItem(BaseModel):
-    category_group_id: uuid.UUID
-    category_group_name: str
+    # A spotlight line is either a category budget or a group budget (spec-115 §2.1).
+    category_group_id: uuid.UUID | None = None
+    category_group_name: str | None = None
+    category_id: uuid.UUID | None = None
+    category_name: str | None = None
     budget_amount: Decimal
     actual_amount: Decimal
     utilization_pct: float
@@ -502,6 +505,46 @@ class BudgetPerformanceResponse(BaseModel):
     group_totals: BudgetPerformanceTotals
 
     model_config = ConfigDict(populate_by_name=True, json_encoders={Decimal: str})
+
+
+class MonthBudgetLine(BaseModel):
+    """One active budget row, as a category line or a group line (spec-115 §2.1)."""
+
+    kind: Literal["category", "group"]
+    category_id: uuid.UUID | None = None
+    category_name: str | None = None
+    category_group_id: uuid.UUID | None = None
+    category_group_name: str | None = None
+    limit: Decimal
+    spent: Decimal
+    remaining: Decimal
+    used_pct: float | None
+    status: Literal["on_track", "warning", "exceeded"]
+    daily_left: Decimal
+    projected_month_end: Decimal
+
+    model_config = ConfigDict(json_encoders={Decimal: str})
+
+
+class MonthBudgetStatus(BaseModel):
+    """The single answer to "am I on budget?" for one month (spec-115 §2.1).
+
+    Amounts are summed as stored: spending transactions carry no currency of
+    their own, so (like the pacing endpoint before it) this assumes one
+    reporting currency per workspace.
+    """
+
+    month: str
+    as_of: date
+    lines: list[MonthBudgetLine] = Field(default_factory=list)
+    covered_spend: Decimal
+    covered_limit: Decimal
+    uncovered_spend: Decimal
+    used_pct: float | None
+    breached_count: int
+    total_spend: Decimal
+
+    model_config = ConfigDict(json_encoders={Decimal: str})
 
 
 class SavingsRatePoint(BaseModel):
