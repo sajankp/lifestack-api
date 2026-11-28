@@ -10,12 +10,14 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
+from app.investing.tax.fy import parse_fy_label
 from app.investing.tax.regime import REGIMES
 from app.investing.tax_whatif_service import (
     FxInfo,
     HarvestReport,
     HoldingContext,
     LotListing,
+    OpportunitiesReport,
     PriceInfo,
     SimulationOutcome,
 )
@@ -261,5 +263,129 @@ def harvest_response(report: HarvestReport, limit: int) -> dict[str, Any]:
             "Unrealised losses use the latest stored price (price_date shown); INR values use "
             "the latest stored market rate, not the Rule 115 rate.",
         ],
+        "disclaimer": DISCLAIMER,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Ways to pay less (spec-113 §5.4)
+# --------------------------------------------------------------------------- #
+
+
+def _inr(value: Decimal) -> str:
+    return f"₹{value:,.2f}"
+
+
+def _qty(value: Decimal) -> str:
+    return f"{value.normalize():f}"
+
+
+def _long_date(value: date) -> str:
+    return f"{value.day} {value.strftime('%b %Y')}"
+
+
+def opportunities_response(report: OpportunitiesReport) -> dict[str, Any]:
+    """``GET /investing/tax/opportunities``: one list, ranked by what each saves this year.
+
+    Savings that land this financial year come first, largest first; the exemption saves tax in
+    *later* years, so it follows and is tagged ``timing: later_years``.
+    """
+    fy_end = parse_fy_label(report.fy_label)[1]
+    items: list[dict[str, Any]] = []
+
+    for row in report.harvest:
+        c = row.candidate
+        saves = c.saves_now_inr or Decimal("0")
+        items.append({
+            "kind": "harvest_loss",
+            "timing": "this_fy",
+            "saves_inr": str(saves),
+            "symbol": c.symbol,
+            "account_name": row.context.snapshot.account_name,
+            "holding_id": str(row.context.holding.public_id),
+            "quantity": _qty(c.quantity),
+            "headline": f"Sell {_qty(c.quantity)} {c.symbol} to book a loss",
+            "detail": c.reason,
+            "adds_to_carry_forward_inr": _s(c.adds_to_carry_forward_inr),
+            "act_by": fy_end.isoformat(),
+        })
+
+    for wait, context in report.waits:
+        snap = context.snapshot
+        detail = (
+            f"Selling {_qty(wait.quantity)} {wait.symbol} today is taxed as short-term "
+            f"(about {_inr(wait.tax_if_sold_today_inr)}). From {_long_date(wait.long_term_from)} "
+            f"it is long-term (about {_inr(wait.tax_if_sold_on_date_inr)}). "
+            f"Waiting saves about {_inr(wait.saves_inr)}."
+        )
+        if wait.crosses_fy:
+            detail += (
+                " That date is in the next financial year, so the later figure assumes no other "
+                "gains that year."
+            )
+        items.append({
+            "kind": "wait_for_long_term",
+            "timing": "this_fy",
+            "saves_inr": str(wait.saves_inr),
+            "symbol": wait.symbol,
+            "account_name": snap.account_name,
+            "holding_id": str(context.holding.public_id),
+            "quantity": _qty(wait.quantity),
+            "headline": f"Hold {wait.symbol} until {_long_date(wait.long_term_from)}",
+            "detail": detail,
+            "wait_until": wait.long_term_from.isoformat(),
+            "days_to_long_term": wait.days_to_long_term,
+            "gain_inr": str(wait.gain_inr),
+            "tax_if_sold_today_inr": str(wait.tax_if_sold_today_inr),
+            "tax_if_sold_on_date_inr": str(wait.tax_if_sold_on_date_inr),
+            "crosses_fy": wait.crosses_fy,
+            "act_by": wait.long_term_from.isoformat(),
+        })
+
+    this_fy = sorted(items, key=lambda i: (-Decimal(i["saves_inr"]), i["symbol"]))
+    total_this_fy = sum((Decimal(i["saves_inr"]) for i in this_fy), Decimal("0"))
+
+    plan = report.exemption
+    if plan is not None:
+        lots = []
+        for lot in plan.lots:
+            ctx = report.exemption_contexts.get(lot.holding_id)
+            lots.append({
+                "symbol": lot.symbol,
+                "account_name": ctx.snapshot.account_name if ctx else "",
+                "holding_id": str(ctx.holding.public_id) if ctx else None,
+                "quantity": _qty(lot.quantity),
+                "gain_inr": str(lot.gain_inr),
+                "tax_avoided_later_inr": str(lot.tax_avoided_later_inr),
+            })
+        this_fy.append({
+            "kind": "use_exemption",
+            "timing": "later_years",
+            "saves_inr": str(plan.tax_avoided_later_inr),
+            "symbol": "",
+            "headline": "Use your tax-free allowance",
+            "detail": (
+                f"{_inr(plan.unused_inr)} of this year's {_inr(plan.exemption_inr)} tax-free "
+                f"allowance on long-term Indian gains is unused, and it does not carry over past "
+                f"{_long_date(plan.deadline)}. Selling the holdings below books about "
+                f"{_inr(plan.fills_inr)} of gain without tax now; the same gain would otherwise "
+                f"be taxed at about {_inr(plan.tax_avoided_later_inr)} later."
+            ),
+            "exemption_inr": str(plan.exemption_inr),
+            "used_inr": str(plan.used_inr),
+            "unused_inr": str(plan.unused_inr),
+            "fills_inr": str(plan.fills_inr),
+            "lots": lots,
+            "act_by": plan.deadline.isoformat(),
+        })
+
+    return {
+        "status": report.baseline_status,
+        "as_of": report.as_of.isoformat(),
+        "fy": report.fy_label,
+        "timezone": report.timezone,
+        "total_saves_this_fy_inr": str(total_this_fy),
+        "opportunities": this_fy,
+        "warnings": report.warnings,
         "disclaimer": DISCLAIMER,
     }

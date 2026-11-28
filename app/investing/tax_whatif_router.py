@@ -33,6 +33,7 @@ from app.investing.tax_whatif_service import (
 from app.investing.tax_whatif_views import (
     harvest_response,
     lot_listing_response,
+    opportunities_response,
     simulation_response,
 )
 
@@ -178,3 +179,27 @@ async def list_harvest_candidates(
         timezone_name=await _timezone_name(user_repo, current_user),
     )
     return harvest_response(report, limit)
+
+
+@router.get("/tax/opportunities")
+async def list_tax_opportunities(
+    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
+    current_user: Annotated[dict, Depends(get_current_user)],
+    user_repo: Annotated[UserRepository, Depends(get_user_repo)],
+    service: Annotated[TaxWhatIfService, Depends(get_investing_tax_whatif_service)],
+    limit: int = 10,
+) -> dict[str, Any]:
+    """Read-only "Ways to pay less": harvest a loss, wait for long-term, use the exemption.
+
+    One list ranked by what each saves this financial year (later-year savings follow). Every figure
+    is the engine's, on top of the year's realised gains, set-off and carry-forward. ``limit`` caps
+    the harvest and wait lists (1-50).
+    """
+    if not 1 <= limit <= 50:
+        _raise(WhatIfError("invalid_page", "limit must be between 1 and 50."))
+    report = await service.opportunities(
+        workspace_id,
+        limit=limit,
+        timezone_name=await _timezone_name(user_repo, current_user),
+    )
+    return opportunities_response(report)
