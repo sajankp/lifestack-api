@@ -18,15 +18,16 @@ from app.core.database import postgres
 from app.finance.models import TaxLossCarryForward
 from app.platform.models import Workspace, WorkspaceMembership
 
-REVISION = "0077_tax_loss_carry_forward"
+REVISION = "0078_overall_budget_scope"
 PREVIOUS = "0076_todo_title_and_category"
+TAX_REVISION = "0077_tax_loss_carry_forward"
 
 
 def test_there_is_exactly_one_alembic_head():
     """Renumber after a rebase if main moved: two heads break `alembic upgrade head`."""
     script = ScriptDirectory.from_config(Config("alembic.ini"))
     assert script.get_heads() == [REVISION]
-    assert script.get_revision(REVISION).down_revision == PREVIOUS
+    assert script.get_revision(REVISION).down_revision == TAX_REVISION
 
 
 async def _workspace(session, ws_id: int) -> int:

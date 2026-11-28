@@ -198,6 +198,7 @@ async def test_compose_range_date_bounds():
     # Mock execute calls
     result_mock = MagicMock()
     result_mock.scalars.return_value.all.return_value = []
+    result_mock.scalars.return_value.first.return_value = None
     result_mock.scalar_one_or_none.return_value = None
     result_mock.all.return_value = []
     session.execute.return_value = result_mock
