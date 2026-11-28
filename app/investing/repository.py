@@ -826,6 +826,7 @@ class CompanyRepository(BaseRepository[Company]):
                     isin=global_instrument.isin,
                     exchange=global_instrument.exchange,
                     exchange_country_override=global_instrument.exchange_country_override,
+                    lock_in_months=global_instrument.lock_in_months,
                     provider_key=global_instrument.provider_key,
                     company_id=copy_id,
                     is_active=global_instrument.is_active,

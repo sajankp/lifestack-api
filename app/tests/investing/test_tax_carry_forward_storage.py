@@ -26,7 +26,7 @@ TAX_REVISION = "0077_tax_loss_carry_forward"
 def test_there_is_exactly_one_alembic_head():
     """Renumber after a rebase if main moved: two heads break `alembic upgrade head`."""
     script = ScriptDirectory.from_config(Config("alembic.ini"))
-    assert script.get_heads() == [REVISION]
+    assert len(script.get_heads()) == 1  # later migrations extend the chain; one head only
     assert script.get_revision(REVISION).down_revision == TAX_REVISION
 
 
@@ -166,4 +166,4 @@ async def test_migration_downgrades_and_upgrades(race_engine, monkeypatch):
         "updated_at",
     }
     assert ["workspace_id", "applies_to_fy", "arising_fy", "term"] in unique.values()
-    assert version == REVISION
+    assert version == ScriptDirectory.from_config(config).get_current_head()

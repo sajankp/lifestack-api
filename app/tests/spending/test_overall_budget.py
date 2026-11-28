@@ -223,7 +223,7 @@ async def test_category_budget_totals_ignore_the_overall_row(override_database_u
 def test_there_is_exactly_one_alembic_head():
     """Renumber after a rebase if main moved: two heads break `alembic upgrade head`."""
     script = ScriptDirectory.from_config(Config("alembic.ini"))
-    assert script.get_heads() == [REVISION]
+    assert len(script.get_heads()) == 1  # later migrations extend the chain; one head only
 
 
 @pytest.mark.asyncio
@@ -264,4 +264,4 @@ async def test_migration_downgrades_and_upgrades(race_engine, monkeypatch):
     await asyncio.to_thread(command.upgrade, config, "head")
     async with race_engine.connect() as conn:
         version = (await conn.execute(text("select version_num from alembic_version"))).scalar()
-    assert version == REVISION
+    assert version == ScriptDirectory.from_config(config).get_current_head()

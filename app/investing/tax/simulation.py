@@ -41,6 +41,8 @@ from app.investing.tax.engine import (
 from app.investing.tax.fy import add_months, fy_label_for_date, months_between
 from app.investing.tax.gains import OrderView, TaxLot, order_total_fees
 from app.investing.tax.holding_period import as_day
+from app.investing.tax.lock_in import is_locked_on
+from app.investing.tax.lock_in import locked_until as lock_end
 from app.investing.tax.regime import REGIMES as REGIME_SPECS
 from app.investing.tax.regime import RegimeSpec, RegimeType
 from app.investing.tax.set_off import CarryForwardRow, tax_from_buckets
@@ -128,6 +130,8 @@ class HoldingSnapshot:
     regime_source: str
     """``ClassificationSource`` value that chose the regime, for audit display."""
     lots: tuple[LotSnapshot, ...] = ()
+    lock_in_months: int | None = None
+    """ELSS-style lock-in (spec-113 §5.5); each lot is locked from its own purchase date."""
 
 
 # --------------------------------------------------------------------------- #
@@ -204,6 +208,10 @@ class SaleSimulation:
     fx_source: str = ""
     assumptions: list[str] = field(default_factory=list)
     message: str | None = None
+    units_locked: Decimal = ZERO
+    """Units left out of the sale because they are still in a lock-in on the sale date."""
+    locked_until: date | None = None
+    """Earliest date any of those units can be sold."""
 
 
 def _bucket_gain(estimate: TaxEstimate | None, regime: RegimeType, term: str) -> Decimal:
@@ -263,11 +271,23 @@ def simulate_sale(
 
     # Open lots sellable on the sale date, oldest acquisition first.
     positive = [lot for lot in holding.lots if lot.quantity > 0]
+    held_by_sale = [lot for lot in positive if _as_day(lot.acquired_at) <= sale_day]
+    # A lot still in its lock-in on the sale date cannot be sold (spec-113 §5.5).
+    locked_lots = [
+        lot
+        for lot in held_by_sale
+        if is_locked_on(lot.acquired_at, holding.lock_in_months, sale_day)
+    ]
+    locked_ids = {id(lot) for lot in locked_lots}
     lots = sorted(
-        (lot for lot in positive if _as_day(lot.acquired_at) <= sale_day),
+        (lot for lot in held_by_sale if id(lot) not in locked_ids),
         key=_lot_order,
     )
-    lots_after_sale = len(positive) - len(lots)
+    lots_after_sale = len(positive) - len(held_by_sale)
+    units_locked = sum((lot.quantity for lot in locked_lots), ZERO)
+    unlock_dates = sorted({
+        d for lot in locked_lots if (d := lock_end(lot.acquired_at, holding.lock_in_months))
+    })
     total_open = sum((lot.quantity for lot in lots), ZERO)
     insufficient = qty > total_open
     to_consume = total_open if insufficient else qty
@@ -533,6 +553,19 @@ def simulate_sale(
             f"{lots_after_sale} open lot(s) acquired after the sale date were excluded "
             "(they cannot be sold on that date)."
         )
+    if locked_lots:
+        by_date: dict[date, Decimal] = {}
+        for lot in locked_lots:
+            unlock = lock_end(lot.acquired_at, holding.lock_in_months)
+            if unlock is not None:
+                by_date[unlock] = by_date.get(unlock, ZERO) + lot.quantity
+        assumptions.append(
+            "; ".join(
+                f"{units.normalize():f} units locked until {d.isoformat()}"
+                for d, units in sorted(by_date.items())
+            )
+            + " (lock-in); they are not part of this sale."
+        )
     assumptions.append("Open lots are as currently recorded; later real trades are not replayed.")
 
     if after is not None and after.status != "success":
@@ -587,6 +620,8 @@ def simulate_sale(
         fx_rate=fx_rate,
         fx_source=fx_source,
         assumptions=assumptions,
+        units_locked=units_locked,
+        locked_until=unlock_dates[0] if unlock_dates else None,
         message=message,
     )
 
@@ -614,6 +649,9 @@ class TaxLotView:
     unrealised_pnl_native: Decimal | None
     """``(current_price - cost) x quantity`` when a current price is given."""
     unrealised_pnl_inr: Decimal | None
+    locked_until: date | None = None
+    """First day this lot can be sold when the holding has a lock-in (ELSS); else None."""
+    is_locked: bool = False
 
 
 def list_tax_lots(
@@ -657,6 +695,8 @@ def list_tax_lots(
                 long_term_from=period.long_term_from,
                 unrealised_pnl_native=pnl_native,
                 unrealised_pnl_inr=pnl_inr,
+                locked_until=lock_end(lot.acquired_at, holding.lock_in_months),
+                is_locked=is_locked_on(lot.acquired_at, holding.lock_in_months, as_of),
             )
         )
     return views
@@ -753,6 +793,8 @@ def harvest_candidates(
         for lot in holding.lots:
             if lot.quantity <= 0:
                 continue
+            if is_locked_on(lot.acquired_at, holding.lock_in_months, as_of):
+                continue  # still in its lock-in: it cannot be sold to book the loss
             loss = (lot.cost_per_unit - price) * lot.quantity
             if loss <= ZERO:
                 continue

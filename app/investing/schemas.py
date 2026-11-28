@@ -4,10 +4,18 @@ from decimal import Decimal
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 
 from app.investing.models import ComplianceVerdict, CorporateActionType, InstrumentType, OrderType
 from app.investing.sectors import normalise_sector
+from app.investing.tax.lock_in import suggested_lock_in_months
 from app.spending.schemas import SourceMetadataResponse
 
 DIVIDEND_INCOME_TYPES = ("dividend", "interest", "coupon")
@@ -276,6 +284,8 @@ class InstrumentUpdate(BaseModel):
     Beats both the brokerage account's market scope and the reference
     security master for this holding.
     """
+    lock_in_months: int | None = Field(default=None, ge=1, le=120)
+    """Months each purchase stays locked (ELSS: 36), or null to clear (spec-113 §5.5)."""
 
     @field_validator("ticker", "isin", "exchange")
     @classmethod
@@ -303,11 +313,20 @@ class InstrumentResponse(BaseModel):
     isin: str | None = None
     exchange: str | None = None
     exchange_country_override: str | None = None
+    lock_in_months: int | None = None
     is_active: bool
     created_at: datetime
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def lock_in_suggestion(self) -> int | None:
+        """36 when the name says ELSS / Tax Saver and no lock-in is set yet; the owner confirms."""
+        if self.lock_in_months is not None:
+            return None
+        return suggested_lock_in_months(self.name)
 
 
 class InstrumentConstituentCreate(BaseModel):

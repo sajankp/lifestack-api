@@ -93,6 +93,12 @@ class Instrument(SQLModel, table=True):
     so the per-holding override lives here.
     """
 
+    lock_in_months: int | None = Field(default=None)
+    """Months after each purchase during which units cannot be sold (ELSS: 36); NULL = none.
+
+    A workspace fact the owner confirms (spec-113 §5.5); never set automatically.
+    """
+
     provider_key: str | None = Field(default=None, max_length=100)
     company_id: int | None = Field(default=None, foreign_key="investing_companies.id", index=True)
     is_active: bool = Field(default=True)

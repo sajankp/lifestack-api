@@ -339,6 +339,11 @@ class TaxWhatIfService:
         regimes = await self.tax_service.regimes_for_holdings(
             workspace_id, profile, holdings, accounts
         )
+        # Lock-in is an instrument setting (spec-113 §5.5); the workspace copy shadows the global row.
+        instruments = await self.tax_service.instrument_repository.get_by_symbols(
+            workspace_id, sorted({h.symbol.upper() for h in holdings})
+        )
+        lock_in_by_symbol = {i.symbol.upper(): i.lock_in_months for i in instruments.values()}
         contexts: list[HoldingContext] = []
         for holding in holdings:
             assert holding.id is not None
@@ -367,6 +372,7 @@ class TaxWhatIfService:
                         regime=regime_spec.key,
                         regime_source=source,
                         lots=lots,
+                        lock_in_months=lock_in_by_symbol.get(holding.symbol.upper()),
                     ),
                     regime_detail=detail,
                     lots_quantity=sum((lot.quantity for lot in lots), Decimal("0")),

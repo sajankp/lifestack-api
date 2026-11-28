@@ -47,6 +47,7 @@ def holding_block(context: HoldingContext) -> dict[str, Any]:
         "currency": snap.currency,
         "holding_quantity": str(context.holding.quantity),
         "open_lots_quantity": str(context.lots_quantity),
+        "lock_in_months": snap.lock_in_months,
         "regime": {
             "type": str(snap.regime),
             "label": spec.label,
@@ -96,6 +97,8 @@ def lot_listing_response(listing: LotListing) -> dict[str, Any]:
             "long_term_from": view.long_term_from.isoformat(),
             "unrealised_pnl_native": _s(view.unrealised_pnl_native),
             "unrealised_pnl_inr": _s(view.unrealised_pnl_inr),
+            "is_locked": view.is_locked,
+            "locked_until": _day(view.locked_until),
         })
     return {
         "status": "success",
@@ -169,6 +172,8 @@ def simulation_response(outcome: SimulationOutcome) -> dict[str, Any]:
             "fy": sim.fy_label,
             "quantity_requested": str(sim.quantity_sold),
             "quantity_consumed": str(sim.quantity_consumed),
+            "quantity_locked": str(sim.units_locked),
+            "locked_until": _day(sim.locked_until),
             "price_per_unit": str(sim.sale_price),
             "sell_fees": str(outcome.sell_fees),
             "currency": sim.currency,
