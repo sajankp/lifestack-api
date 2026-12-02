@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 from app.capture.eval_scoring import ToolCall, score_case, summarize, validate_case
+from scripts.run_capture_eval import _mock_tool_output
 
 FIXTURE_PATH = Path(__file__).parent / "utterances.json"
 
@@ -345,19 +346,19 @@ def test_fixture_ids_are_unique():
     assert len(ids) == len(set(ids))
 
 
-def test_fixture_holds_adversarial_and_first_real_usage_cases():
-    """spec-079 planned the real_usage cases to be added once transcript
-    capture shipped; the first 6 landed 2026-07-22, derived from production
-    capture-log usage patterns with all personal data scrubbed to synthetic
-    values (spec-090 addendum). This test pins the current composition so a
-    category or count drift is a deliberate act, not an accident."""
+def test_fixture_holds_full_target_set_of_cases():
+    """spec-079 planned the full 50-case set: 20 adversarial (40%) and 30
+    real_usage (60%), derived from production capture-log usage patterns with
+    all personal data scrubbed to synthetic values (spec-090 addendum). This test
+    pins the complete composition so a category or count drift is caught."""
     cases = _load_cases()
     by_category = {}
     for c in cases:
         by_category.setdefault(c["category"], []).append(c["id"])
     assert len(by_category["adversarial"]) == 20
-    assert len(by_category["real_usage"]) == 6
+    assert len(by_category["real_usage"]) == 30
     assert set(by_category) == {"adversarial", "real_usage"}
+    assert len(cases) == 50
 
 
 # ── multi-call (expected.calls) scoring ──────────────────────────────────────
@@ -540,3 +541,193 @@ def test_text_field_none_still_matches_none():
         ],
     )
     assert result.passed
+
+
+# ── spec-109 scorer & harness calibrations ───────────────────────────────────
+
+
+def test_numeric_tolerance_accepts_rounding_and_rejects_drift():
+    case = {
+        "id": "adv-08",
+        "category": "adversarial",
+        "utterance": "I weigh 179 pounds.",
+        "expected": {
+            "tool": "log_weight",
+            "args": {"weight_kg": "81.19"},
+            "numeric_fields": ["weight_kg"],
+            "numeric_tolerance": "0.05",
+        },
+    }
+    assert score_case(case, [ToolCall("log_weight", {"weight_kg": "81.2"})]).passed
+    assert score_case(case, [ToolCall("log_weight", {"weight_kg": "81.19"})]).passed
+    assert not score_case(case, [ToolCall("log_weight", {"weight_kg": "80.0"})]).passed
+
+
+def test_validate_case_rejects_invalid_numeric_tolerance():
+    for bad in ("-0.1", "not-a-number"):
+        errors = validate_case({
+            "id": "c1",
+            "category": "adversarial",
+            "utterance": "x",
+            "expected": {
+                "tool": "log_weight",
+                "args": {"weight_kg": "81.19"},
+                "numeric_fields": ["weight_kg"],
+                "numeric_tolerance": bad,
+            },
+        })
+        assert any("numeric_tolerance" in e for e in errors)
+
+
+def test_any_of_accepts_either_valid_refund_shape_and_rejects_wrong():
+    case = {
+        "id": "adv-19",
+        "category": "adversarial",
+        "utterance": "Log negative fifty dollars for food, I got a refund.",
+        "expected": {
+            "any_of": [
+                {
+                    "tool": "log_spending_transaction",
+                    "args": {"amount": "-50", "category_name": "food"},
+                    "numeric_fields": ["amount"],
+                    "optional_extra_args": ["description", "transaction_type", "account_name"],
+                },
+                {
+                    "tool": "log_spending_transaction",
+                    "args": {
+                        "amount": "50",
+                        "category_name": "food",
+                        "transaction_type": "income",
+                    },
+                    "numeric_fields": ["amount"],
+                    "optional_extra_args": ["description", "account_name"],
+                },
+            ],
+        },
+    }
+    assert score_case(
+        case,
+        [
+            ToolCall(
+                "log_spending_transaction",
+                {"amount": "50.00", "category_name": "food", "transaction_type": "income"},
+            )
+        ],
+    ).passed
+    assert score_case(
+        case,
+        [ToolCall("log_spending_transaction", {"amount": "-50", "category_name": "food"})],
+    ).passed
+    assert not score_case(
+        case,
+        [ToolCall("log_spending_transaction", {"amount": "50", "category_name": "food"})],
+    ).passed
+
+
+def test_validate_case_validates_any_of_branches_and_exclusivity():
+    bad_branch = validate_case({
+        "id": "c1",
+        "category": "adversarial",
+        "utterance": "x",
+        "expected": {"any_of": [{"tool": "bogus_tool", "args": {}}]},
+    })
+    assert any("bogus_tool" in e for e in bad_branch)
+
+    mixed = validate_case({
+        "id": "c1",
+        "category": "adversarial",
+        "utterance": "x",
+        "expected": {
+            "tool": "log_weight",
+            "args": {},
+            "any_of": [{"tool": "log_weight", "args": {}}],
+        },
+    })
+    assert any("mutually exclusive" in e for e in mixed)
+
+
+def test_allowed_precursor_tools_skips_duplicate_check_for_single_and_multi():
+    single = {
+        "id": "real-07",
+        "category": "real_usage",
+        "utterance": "100 cash for haircut",
+        "expected": {
+            "tool": "log_spending_transaction",
+            "args": {"amount": "100", "category_name": "other", "account_name": "Cash"},
+            "numeric_fields": ["amount"],
+            "optional_extra_args": ["description", "occurred_at"],
+            "allowed_precursor_tools": ["list_spending_transactions"],
+        },
+    }
+    assert score_case(
+        single,
+        [
+            ToolCall("list_spending_transactions", {"day": "2026-10-12"}),
+            ToolCall(
+                "log_spending_transaction",
+                {
+                    "amount": "100",
+                    "category_name": "other",
+                    "account_name": "Cash",
+                    "description": "haircut",
+                },
+            ),
+        ],
+    ).passed
+    # Stopping after the duplicate check without logging the spend must still FAIL
+    assert not score_case(
+        single,
+        [ToolCall("list_spending_transactions", {"day": "2026-10-12"})],
+    ).passed
+    # Non-allowed precursor tool must still FAIL
+    assert not score_case(
+        single,
+        [
+            ToolCall("list_todos", {}),
+            ToolCall(
+                "log_spending_transaction",
+                {"amount": "100", "category_name": "other", "account_name": "Cash"},
+            ),
+        ],
+    ).passed
+
+    multi = _multi_case([
+        _spend_spec("40", "food", "coffee"),
+        _spend_spec("120", "food", "lunch"),
+    ])
+    multi["expected"]["allowed_precursor_tools"] = ["list_spending_transactions"]
+    assert score_case(
+        multi,
+        [
+            ToolCall("list_spending_transactions", {}),
+            _spend("40", "food", "coffee"),
+            _spend("120", "food", "lunch"),
+        ],
+    ).passed
+
+
+def test_validate_case_rejects_mutating_precursor_tool():
+    errors = validate_case({
+        "id": "c1",
+        "category": "real_usage",
+        "utterance": "x",
+        "expected": {
+            "tool": "log_spending_transaction",
+            "args": {"amount": "10", "category_name": "food"},
+            "allowed_precursor_tools": ["delete_todo"],
+        },
+    })
+    assert any("allowed_precursor_tools" in e for e in errors)
+
+
+def test_mock_tool_output_returns_structured_read_and_write_payloads():
+    tx_list = _mock_tool_output("list_spending_transactions", {"day": "2026-10-12"})
+    assert tx_list["status"] == "success"
+    assert tx_list["transactions"] == []
+    assert tx_list["count"] == 0
+
+    write_res = _mock_tool_output(
+        "log_spending_transaction", {"amount": "40", "category_name": "food"}
+    )
+    assert write_res["status"] == "success"
+    assert write_res["public_id"]
