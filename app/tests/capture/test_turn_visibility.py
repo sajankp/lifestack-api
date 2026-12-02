@@ -84,6 +84,7 @@ def test_setup_emits_configured_vad_fields_only(monkeypatch):
 def test_modality_attempts_skip_text_probe_on_3x_models():
     assert _modality_attempts("models/gemini-3.1-flash-live-preview")[0] == ["AUDIO"]
     assert _modality_attempts("models/gemini-3.8-live")[0] == ["AUDIO"]
+    assert _modality_attempts("models/gemini-4-live")[0] == ["AUDIO"]
     assert _modality_attempts("models/gemini-2.5-flash-preview-native-audio-18-12")[0] == [
         "TEXT",
         "AUDIO",
@@ -95,13 +96,14 @@ def test_modality_attempts_keep_fallbacks():
 
 
 def test_38_setup_omits_thinking_config_and_declares_tools_blocking(monkeypatch):
-    monkeypatch.setattr(settings, "GEMINI_MODEL", "models/gemini-3.8-live")
+    for model in ("models/gemini-3.8-live", "models/gemini-4-live"):
+        monkeypatch.setattr(settings, "GEMINI_MODEL", model)
 
-    setup = _build_setup_message(["AUDIO"])["setup"]
+        setup = _build_setup_message(["AUDIO"])["setup"]
 
-    assert "thinkingConfig" not in setup["generationConfig"]
-    decls = setup["tools"][0]["functionDeclarations"]
-    assert decls and all(d.get("behavior") == "BLOCKING" for d in decls)
+        assert "thinkingConfig" not in setup["generationConfig"], model
+        decls = setup["tools"][0]["functionDeclarations"]
+        assert decls and all(d.get("behavior") == "BLOCKING" for d in decls), model
 
 
 def test_31_setup_keeps_thinking_budget_and_no_behavior(monkeypatch):

@@ -1,0 +1,33 @@
+{
+  "total": 48,
+  "passed": 45,
+  "accuracy": 0.9375,
+  "failures": [
+    {
+      "id": "adv-05",
+      "reason": "arg 'title' mismatch: expected 'Renew my passport', got 'Renew passport'"
+    },
+    {
+      "id": "real-02",
+      "reason": "no one-to-one matching between expected calls ['log_spending_transaction', 'log_spending_transaction'] and actual calls [('log_spending_transaction', {'description': 'bus ticket', 'category_name': 'transport', 'account_name': 'HDFC Card', 'amount': '30'}), ('log_spending_transaction', {'account_name': 'HDFC Card', 'amount': '30', 'description': 'bus ticket', 'allow_duplicate': True, 'category_name': 'transport'})]"
+    },
+    {
+      "id": "real-08",
+      "reason": "arg 'account_name' mismatch: expected 'Cash', got 'cash'"
+    }
+  ],
+  "skipped": [
+    {
+      "id": "adv-18",
+      "reason": "skipped: Relative date ('manana') resolves against the live eval-run date, so due_date can't be a fixed expected value without a date-aware scorer extension. Routing (create_todo_task, translated title) is still worth eyeballing manually; excluded from the accuracy denominator."
+    },
+    {
+      "id": "real-04",
+      "reason": "skipped: Relative-date batch: expected occurred_at depends on the run date, which the static fixture cannot pin. The dominant production pattern is exactly this ('yesterday's expenses: ...' batches \u2014 spec-090 addendum); enable once the harness supports dynamic date expectations."
+    }
+  ],
+  "run_at": "2026-12-02T18:39:09.074291+00:00",
+  "model": "models/gemini-3.1-flash-live-preview",
+  "thinking_budget": 512,
+  "fixture": "app/tests/capture/eval/utterances.json"
+}
