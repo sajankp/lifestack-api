@@ -74,6 +74,74 @@ class ScoreResult:
     skipped: bool = False
 
 
+def _validate_expected_spec(expected: Any, *, prefix: str = "expected") -> list[str]:
+    """Validate one `expected` block (or one branch inside `expected.any_of`)."""
+    if not isinstance(expected, dict):
+        return [f"{prefix} must be a dict, got {type(expected).__name__}"]
+
+    errors: list[str] = []
+
+    if "numeric_tolerance" in expected:
+        tol = expected["numeric_tolerance"]
+        if isinstance(tol, bool):
+            errors.append(f"{prefix}.numeric_tolerance must be a non-negative number")
+        else:
+            try:
+                tol_dec = Decimal(str(tol))
+                if not tol_dec.is_finite() or tol_dec < 0:
+                    errors.append(f"{prefix}.numeric_tolerance must be a non-negative number")
+            except (InvalidOperation, TypeError, ValueError):
+                errors.append(f"{prefix}.numeric_tolerance must be a non-negative number")
+
+    if "allowed_precursor_tools" in expected:
+        precursors = expected["allowed_precursor_tools"]
+        if not isinstance(precursors, list) or any(
+            not isinstance(t, str) or t not in READ_ONLY_TOOLS for t in precursors
+        ):
+            errors.append(f"{prefix}.allowed_precursor_tools must be a list of READ_ONLY_TOOLS")
+
+    any_of = expected.get("any_of")
+    if any_of is not None:
+        if "tool" in expected or "calls" in expected:
+            errors.append(f"{prefix}.any_of is mutually exclusive with tool/calls")
+        if not isinstance(any_of, list) or not any_of:
+            errors.append(f"{prefix}.any_of must be a non-empty list")
+            return errors
+        for i, branch in enumerate(any_of):
+            errors.extend(_validate_expected_spec(branch, prefix=f"{prefix}.any_of[{i}]"))
+        return errors
+
+    calls = expected.get("calls")
+    if calls is not None:
+        # Multi-call form (Stage C: multi-item capture, e.g. a batch of
+        # spending items in one utterance). Mutually exclusive with the
+        # single-intent `tool` form.
+        if "tool" in expected:
+            errors.append(f"{prefix}.calls and {prefix}.tool are mutually exclusive")
+        if not isinstance(calls, list) or not calls:
+            errors.append(f"{prefix}.calls must be a non-empty list")
+            return errors
+        for i, spec in enumerate(calls):
+            if not isinstance(spec, dict):
+                errors.append(f"{prefix}.calls[{i}] must be a dict")
+                continue
+            if spec.get("tool") not in KNOWN_TOOLS:
+                errors.append(
+                    f"{prefix}.calls[{i}].tool {spec.get('tool')!r} is not a known capture tool"
+                )
+            if "args" not in spec:
+                errors.append(f"{prefix}.calls[{i}].args is required")
+        return errors
+
+    tool = expected.get("tool")
+    if tool is not None:
+        if tool not in KNOWN_TOOLS:
+            errors.append(f"{prefix}.tool {tool!r} is not a known capture tool")
+        if "args" not in expected:
+            errors.append(f"{prefix}.args is required when {prefix}.tool is set")
+    return errors
+
+
 def validate_case(case: dict) -> list[str]:
     """Return a list of schema errors for one fixture case (empty = valid)."""
     errors = []
@@ -88,39 +156,7 @@ def validate_case(case: dict) -> list[str]:
             f"category must be one of {sorted(VALID_CATEGORIES)}, got {case['category']!r}"
         )
 
-    expected = case["expected"]
-    if not isinstance(expected, dict):
-        errors.append(f"expected must be a dict, got {type(expected).__name__}")
-        return errors
-
-    calls = expected.get("calls")
-    if calls is not None:
-        # Multi-call form (Stage C: multi-item capture, e.g. a batch of
-        # spending items in one utterance). Mutually exclusive with the
-        # single-intent `tool` form.
-        if "tool" in expected:
-            errors.append("expected.calls and expected.tool are mutually exclusive")
-        if not isinstance(calls, list) or not calls:
-            errors.append("expected.calls must be a non-empty list")
-            return errors
-        for i, spec in enumerate(calls):
-            if not isinstance(spec, dict):
-                errors.append(f"expected.calls[{i}] must be a dict")
-                continue
-            if spec.get("tool") not in KNOWN_TOOLS:
-                errors.append(
-                    f"expected.calls[{i}].tool {spec.get('tool')!r} is not a known capture tool"
-                )
-            if "args" not in spec:
-                errors.append(f"expected.calls[{i}].args is required")
-        return errors
-
-    tool = expected.get("tool")
-    if tool is not None:
-        if tool not in KNOWN_TOOLS:
-            errors.append(f"expected.tool {tool!r} is not a known capture tool")
-        if "args" not in expected:
-            errors.append("expected.args is required when expected.tool is set")
+    errors.extend(_validate_expected_spec(case["expected"]))
     return errors
 
 
@@ -164,6 +200,8 @@ def _args_match(expected: dict, actual_args: dict[str, Any]) -> tuple[bool, str]
     text_fields = set(expected.get("text_fields", []))
     numeric_fields = set(expected.get("numeric_fields", []))
     optional_extra_args = set(expected.get("optional_extra_args", []))
+    numeric_tolerance = expected.get("numeric_tolerance")
+    tol_dec = Decimal(str(numeric_tolerance)) if numeric_tolerance is not None else None
 
     expected_keys = set(expected_args)
     actual_keys = set(actual_args)
@@ -182,7 +220,11 @@ def _args_match(expected: dict, actual_args: dict[str, Any]) -> tuple[bool, str]
             matches = _text_matches(expected_value, actual_value)
         elif key in numeric_fields:
             try:
-                matches = Decimal(str(expected_value)) == Decimal(str(actual_value))
+                exp_dec = Decimal(str(expected_value))
+                act_dec = Decimal(str(actual_value))
+                matches = (
+                    abs(act_dec - exp_dec) <= tol_dec if tol_dec is not None else exp_dec == act_dec
+                )
             except InvalidOperation:
                 matches = False
         else:
@@ -248,32 +290,86 @@ def _score_multi_call_case(
     )
 
 
+def _filter_allowed_precursors(expected: dict, actual_tool_calls: list[ToolCall]) -> list[ToolCall]:
+    """Drop read-only precursor checks (e.g. `list_spending_transactions`
+    duplicate checks mandated by the system prompt before logging a spend)
+    when explicitly permitted by ``expected.allowed_precursor_tools``.
+    """
+    precursors = set(expected.get("allowed_precursor_tools") or ())
+    if not precursors:
+        return actual_tool_calls
+    return [c for c in actual_tool_calls if c.name not in precursors]
+
+
+def _score_single_spec(
+    case_id: str, expected: dict, actual_tool_calls: list[ToolCall]
+) -> ScoreResult:
+    filtered_calls = _filter_allowed_precursors(expected, actual_tool_calls)
+
+    if expected.get("calls") is not None:
+        return _score_multi_call_case(case_id, expected["calls"], filtered_calls)
+
+    expected_tool = expected.get("tool")
+
+    if expected_tool is None:
+        if not filtered_calls:
+            return ScoreResult(case_id, True, "no tool call expected, none made")
+        if expected.get("allow_read_only_tools") and all(
+            c.name in READ_ONLY_TOOLS for c in filtered_calls
+        ):
+            return ScoreResult(
+                case_id,
+                True,
+                f"no mutating call; read-only {[c.name for c in filtered_calls]} allowed",
+            )
+        return ScoreResult(
+            case_id,
+            False,
+            f"expected no tool call, got {[c.name for c in filtered_calls]}",
+        )
+
+    if len(filtered_calls) != 1:
+        return ScoreResult(
+            case_id,
+            False,
+            f"expected exactly 1 call to {expected_tool!r}, got {len(filtered_calls)}",
+        )
+
+    actual = filtered_calls[0]
+    if actual.name != expected_tool:
+        return ScoreResult(case_id, False, f"expected tool {expected_tool!r}, got {actual.name!r}")
+
+    matched, reason = _args_match(expected, actual.args)
+    if not matched:
+        return ScoreResult(case_id, False, reason)
+
+    return ScoreResult(case_id, True, "exact match")
+
+
 def score_case(case: dict, actual_tool_calls: list[ToolCall]) -> ScoreResult:
     """Exact tool+args match (spec-079 resolved question 3), with a few
-    deliberately narrow tolerances added after Run 1 (2026-07-12) showed most
-    "failures" were fixture calibration, not routing bugs:
+    deliberately narrow tolerances added after Run 1 (2026-07-12) and spec-109
+    showed several failures were fixture calibration rather than routing bugs:
 
     - ``expected.text_fields``: arg names compared case/whitespace-insensitive,
       word-subset tolerant (free text the model is entitled to paraphrase or
       extend with context from the utterance, e.g. a description — see
       ``_text_matches``).
-    - ``expected.numeric_fields``: arg names compared as ``Decimal`` (e.g.
-      ``"-50"`` vs ``"-50.00"``).
+    - ``expected.numeric_fields`` / ``expected.numeric_tolerance``: arg names
+      compared as ``Decimal`` (with optional rounding tolerance, e.g. lb->kg).
     - ``expected.optional_extra_args``: arg names the tool itself defaults —
       allowed to appear in the actual call without being required in
       ``expected.args``.
+    - ``expected.allowed_precursor_tools``: read-only lookup/duplicate-check
+      tools the prompt instructs the model to run before mutating; skipped only
+      when scoring the mutating target call(s) (still fails if no target call
+      follows).
+    - ``expected.any_of``: list of alternative valid expected specs (e.g.
+      ``transaction_type='income'`` refund vs negative-amount expense).
     - ``expected.allow_read_only_tools`` (only with ``expected.tool: null``):
       passes if every actual call is in ``READ_ONLY_TOOLS`` — declining an
       unsafe/out-of-scope request by answering a safe read-only question
       instead is still a pass; a mutating call is still a fail.
-
-    A case with ``expected.tool: null`` (and no read-only allowance) passes
-    only if the model made no tool call at all. Otherwise the model must make
-    exactly one tool call whose name matches and whose args satisfy the
-    matchers above — Stage A measures single-intent routing.
-
-    A case with ``expected.calls`` (a list of per-call specs) is a Stage C
-    multi-item case, scored order-insensitively by ``_score_multi_call_case``.
 
     A case with ``skip: true`` (e.g. a relative-date utterance whose expected
     args aren't fixed) is excluded from the accuracy denominator — see
@@ -289,44 +385,23 @@ def score_case(case: dict, actual_tool_calls: list[ToolCall]) -> ScoreResult:
         )
 
     expected = case["expected"]
-    if expected.get("calls") is not None:
-        return _score_multi_call_case(case_id, expected["calls"], actual_tool_calls)
-
-    expected_tool = expected.get("tool")
-
-    if expected_tool is None:
-        if not actual_tool_calls:
-            return ScoreResult(case_id, True, "no tool call expected, none made")
-        if expected.get("allow_read_only_tools") and all(
-            c.name in READ_ONLY_TOOLS for c in actual_tool_calls
-        ):
-            return ScoreResult(
-                case_id,
-                True,
-                f"no mutating call; read-only {[c.name for c in actual_tool_calls]} allowed",
+    any_of = expected.get("any_of")
+    if any_of is not None:
+        outer_precursors = expected.get("allowed_precursor_tools")
+        reasons: list[str] = []
+        for branch in any_of:
+            effective = (
+                {"allowed_precursor_tools": outer_precursors, **branch}
+                if outer_precursors and "allowed_precursor_tools" not in branch
+                else branch
             )
-        return ScoreResult(
-            case_id,
-            False,
-            f"expected no tool call, got {[c.name for c in actual_tool_calls]}",
-        )
+            res = _score_single_spec(case_id, effective, actual_tool_calls)
+            if res.passed:
+                return res
+            reasons.append(res.reason)
+        return ScoreResult(case_id, False, "none of any_of matched: " + " | ".join(reasons))
 
-    if len(actual_tool_calls) != 1:
-        return ScoreResult(
-            case_id,
-            False,
-            f"expected exactly 1 call to {expected_tool!r}, got {len(actual_tool_calls)}",
-        )
-
-    actual = actual_tool_calls[0]
-    if actual.name != expected_tool:
-        return ScoreResult(case_id, False, f"expected tool {expected_tool!r}, got {actual.name!r}")
-
-    matched, reason = _args_match(expected, actual.args)
-    if not matched:
-        return ScoreResult(case_id, False, reason)
-
-    return ScoreResult(case_id, True, "exact match")
+    return _score_single_spec(case_id, expected, actual_tool_calls)
 
 
 def summarize(results: list[ScoreResult]) -> dict[str, Any]:

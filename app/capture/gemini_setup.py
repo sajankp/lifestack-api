@@ -25,12 +25,16 @@ def _model_id(model: str) -> str:
 
 
 def is_gemini_3x(model: str) -> bool:
-    """3.x Live models only accept AUDIO output modality (spec-079, spec-109)."""
-    return _model_id(model).startswith("gemini-3")
+    """3.x and newer Live models only accept AUDIO output modality (spec-079, spec-109)."""
+    return _model_id(model).startswith(("gemini-3", "gemini-4"))
 
 
 def is_gemini_38(model: str) -> bool:
-    return _model_id(model).startswith("gemini-3.8")
+    """Live models that omit thinkingBudget and declare tools BLOCKING (3.8-live, 4-live)."""
+    mid = _model_id(model)
+    if "extended-thinking" in mid or "translate" in mid:
+        return False
+    return mid.startswith(("gemini-3.8", "gemini-4"))
 
 
 async def _fetch_workspace_context(workspace_id: int) -> str:

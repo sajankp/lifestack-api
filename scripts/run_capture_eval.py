@@ -27,6 +27,7 @@ from pathlib import Path
 
 from app.capture.agent import _connect_gemini
 from app.capture.eval_scoring import ScoreResult, ToolCall, score_case, summarize, validate_case
+from app.capture.gemini_setup import is_gemini_38
 from app.config import settings
 
 # Matches the workspace vocabulary assumed by app/tests/capture/eval/utterances.json.
@@ -41,6 +42,39 @@ _EVAL_WORKSPACE_CONTEXT = (
 )
 
 _TURN_TIMEOUT_SECONDS = 15.0
+_MOCK_PUBLIC_ID = "00000000-0000-0000-0000-000000000001"
+
+
+def _mock_tool_output(name: str, args: dict) -> dict:
+    """Return realistic read-only/write shapes without touching the DB.
+
+    A bare ``{"status": "success"}`` gives duplicate-check calls
+    (``list_spending_transactions``) no empty-list signal and leaves write
+    tools without an entity id, which can provoke retries (spec-109).
+    """
+    if name in ("list_spending_transactions", "find_spending_transactions"):
+        return {"status": "success", "count": 0, "transactions": []}
+    if name in ("list_todos", "list_next_due_items"):
+        return {"status": "success", "total": 0, "items": []}
+    if name in ("list_transfers", "find_transfers"):
+        return {"status": "success", "count": 0, "transfers": []}
+    if name == "get_account_balances":
+        return {
+            "status": "success",
+            "accounts": [
+                {"name": "Cash", "account_type": "wallet", "balance": "1000.00"},
+                {"name": "HDFC Card", "account_type": "credit_card", "balance": "0.00"},
+            ],
+        }
+    if name == "get_investing_summary":
+        return {
+            "status": "success",
+            "total_value": "10000.00",
+            "holdings_count": 2,
+            "cash_total": "500.00",
+            "reporting_currency": "USD",
+        }
+    return {"status": "success", "public_id": _MOCK_PUBLIC_ID, **args}
 
 
 async def _run_one_case(case: dict) -> list[ToolCall]:
@@ -60,14 +94,16 @@ async def _run_one_case(case: dict) -> list[ToolCall]:
                 if tool_call:
                     function_responses = []
                     for fc in tool_call.get("functionCalls") or []:
-                        calls.append(ToolCall(fc.get("name"), fc.get("args") or {}))
+                        name = fc.get("name") or ""
+                        args = fc.get("args") or {}
+                        calls.append(ToolCall(name, args))
                         # Sequential function calling blocks the model's turn
                         # until a response arrives — synthesize one without
                         # ever calling execute_agent_tool (no real writes).
                         function_responses.append({
                             "id": fc.get("id"),
-                            "name": fc.get("name"),
-                            "response": {"output": {"status": "success"}},
+                            "name": name,
+                            "response": {"output": _mock_tool_output(name, args)},
                         })
                     if function_responses:
                         await gemini_ws.send(
@@ -127,6 +163,9 @@ async def run_eval(fixture_path: Path) -> dict:
     summary = summarize(results)
     summary["run_at"] = datetime.now(UTC).isoformat()
     summary["model"] = settings.GEMINI_MODEL
+    summary["thinking_budget"] = (
+        None if is_gemini_38(settings.GEMINI_MODEL) else settings.GEMINI_THINKING_BUDGET
+    )
     summary["fixture"] = str(fixture_path)
     return summary
 
@@ -144,10 +183,18 @@ def main() -> None:
         default=None,
         help="Override settings.GEMINI_MODEL for an A/B run without editing .env",
     )
+    parser.add_argument(
+        "--thinking-budget",
+        type=int,
+        default=None,
+        help="Override settings.GEMINI_THINKING_BUDGET for models that accept thinkingConfig",
+    )
     args = parser.parse_args()
 
     if args.model:
         settings.GEMINI_MODEL = args.model
+    if args.thinking_budget is not None:
+        settings.GEMINI_THINKING_BUDGET = args.thinking_budget
 
     summary = asyncio.run(run_eval(args.fixture))
 

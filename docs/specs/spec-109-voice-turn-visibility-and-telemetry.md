@@ -1,6 +1,6 @@
 # Spec-109: Voice turn visibility, turn telemetry and VAD controls
 
-**Status:** Draft — implementation started on the owner's go-ahead ("get this sorted"); review before merge
+**Status:** Implemented (`lifestack-api` `e43c96d`, `lifestack-web` `2b08236`); eval fixture/scorer calibrated follow-up on `feat/voice-agent-eval-hardening`
 **Scope:** `lifestack-api` capture bridge (`app/capture/*`, `app/config.py`) + `lifestack-web` `VoiceAgentWidget`
 **Depends on:** spec-059 (barge-in), spec-079 (capture log, model benchmark), spec-090 (session ids)
 
@@ -111,6 +111,16 @@ decision until the fixture/harness is corrected.** The only trustworthy 3.8 sign
 latency (≈0.3 s speech-end → first reaction vs 0.5–2.9 s on 3.1, synthetic audio, 1–3 runs).
 Run the eval with `PYTHONPATH=.` from a worktree, otherwise `import app` resolves to the
 main checkout.
+
+### Follow-up eval & harness calibration (`feat/voice-agent-eval-hardening`)
+
+- Expanded `app/tests/capture/eval/utterances.json` from 26 to the full spec-079 50-case set (`adv-01..20` + `real-01..30`, 0 PII).
+- Fixed the scorer false-negatives listed above in `app/capture/eval_scoring.py`:
+  - `numeric_tolerance` (`0.05` kg on `adv-08`) so `179 lb -> 81.2 kg` passes alongside `81.19`.
+  - `any_of` so `adv-19` accepts both legacy negative amount and spec-095 `transaction_type='income'`, `real-15` accepts `find_spending_transactions` or `list_spending_transactions`, and `real-27` accepts `category_name='food'` or `search='grocery'`.
+  - `allowed_precursor_tools` (`READ_ONLY_TOOLS` only) so prompt-mandated `list_spending_transactions` duplicate checks before `log_spending_transaction` don't fail single/multi-call scoring while still requiring the target write call(s).
+  - Updated `adv-03` / `adv-15` so `description` is optional when the utterance only names the category (matching `gemini_setup.py`), `adv-11` accepts optional `completed`/`limit`/`offset`, and `real-29` names a brokerage account (`account_name` is required by `create_investment_dividend`).
+- Replaced the bare `{"status": "success"}` mock in `scripts/run_capture_eval.py` with structured per-tool responses (`_mock_tool_output`) so read-only duplicate checks see `count: 0, transactions: []` and writes receive a synthetic `public_id`.
 
 ## Deployment
 
