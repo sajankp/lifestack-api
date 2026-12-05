@@ -143,8 +143,8 @@ lifestack-api/
 |   |   `-- tests/
 |   |
 |   |-- investing/
-|   |   |-- router.py
-|   |   |-- service.py
+|   |   |-- router.py            # composes router_{holdings,orders,reports_tax}, tax_whatif, theme
+|   |   |-- service.py           # compatibility facade over holding/dividend/market_data/analytics
 |   |   |-- order_service.py
 |   |   |-- performance_service.py
 |   |   |-- performance_report.py
@@ -154,7 +154,7 @@ lifestack-api/
 |   |   |-- tax_whatif_router.py
 |   |   |-- compliance_service.py
 |   |   |-- theme_router.py
-|   |   |-- repository.py
+|   |   |-- repository.py        # compatibility barrel over {holding,order,instrument,market}_repository
 |   |   |-- response_helpers.py  # response schema transformations
 |   |   |-- models.py
 |   |   |-- schemas.py
@@ -164,17 +164,17 @@ lifestack-api/
 |   |   |-- router.py
 |   |   `-- schemas.py           # logic lives in application/workflows.py (DashboardSummaryWorkflow)
 |   |
-|   |-- application/             # cross-module workflows, briefings, insights & CLI/scheduler jobs
+|   |-- application/             # cross-module workflows (workflows*.py), insights & scheduler jobs (jobs*.py)
 |   |-- health/                  # medications, symptoms, logs & flexible measurements/
 |   |-- capture/                 # WebSocket Gemini Live voice agent & domain tool mixins (tools*.py)
 |   |-- mcp/                     # FastMCP server, OAuth/PAT auth, grant repo & 10 domain tool modules (tools/)
 |   |-- observability/           # in-process Prometheus collectors, PostHog OTLP export, db_profile & pg_stat
 |   |-- platform/                # workspace, membership, role models & demo reset
 |   |-- exports/                 # Data export generation
-|   |-- imports/                 # CSV/PDF imports (CAMS CAS, Demat CAS, statements) & revert safety
+|   |-- imports/                 # CSV/PDF imports (CAMS CAS, Demat CAS, statements) & validation/commit services
 |   |-- notifications/           # System notifications, web push & Resend email delivery
 |   |-- summaries/               # Weekly & monthly wealth summaries
-|   |-- finance/                 # Accounts, net worth history, activity feed, LRS & FX rates
+|   |-- finance/                 # Accounts, transfers, net worth, activity feed, LRS & FX services
 |   |-- cli/                     # CLI runner (`python -m app.cli.run --job ...`), push & pg_top_queries
 |   |-- testing/                 # Local mock tools & test hooks
 |   `-- tests/
@@ -846,7 +846,7 @@ This balances developer velocity (fast push feedback) with release confidence (f
 | Voice correction, MCP research & agent operations, periodic summaries & unified money flow — activity feed, spend pacing, dividend credit flexibility (Specs 093–097) | ✅ Done |
 | Capital gains tax engine, look-through sector/theme exposure, LRS/FX audit, Halal compliance, report history & global constituent isolation (Specs 098–108) | ✅ Done |
 | Voice turn telemetry, low-RAM Prometheus + `pg_stat_statements` observability, flexible health measurements & product reshape — Today/Money/Investments, STCL/LTCL set-off & carry-forward, budget rule & actionable push (Specs 109–115) | ✅ Done |
-| AST module-boundary ratchet (`test_module_boundaries.py`), `PerformanceService` session-concurrency fix & domain service splits (`spending/*_service.py`, `capture/tools*.py`) | ✅ Done |
+| AST module-boundary ratchet (`test_module_boundaries.py`), `PerformanceService` session-concurrency fix, PG 18 testcontainer alignment, `auth` boundary decoupling & domain splits (`spending/`, `capture/`, `finance/`, `investing/`, `imports/`, `application/`) | ✅ Done |
 
 ### Phase 2 - AI and Integrations
 - design AI adapter architecture (provider-agnostic)

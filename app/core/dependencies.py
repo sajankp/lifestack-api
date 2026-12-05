@@ -1,3 +1,5 @@
+from typing import Annotated
+
 from fastapi import Depends, Request
 from slowapi import Limiter
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,6 +14,7 @@ from app.auth.dependencies import get_auth_session_repo as get_auth_session_repo
 from app.auth.dependencies import get_current_user as get_current_user
 from app.auth.dependencies import get_current_user_optional as get_current_user_optional
 from app.auth.dependencies import get_user_repo as get_user_repo
+from app.auth.repository import UserRepository
 from app.auth.service import AuthService
 from app.config import settings
 from app.core.audit import AuditLogger
@@ -156,6 +159,15 @@ async def get_response_cache() -> ResponseCache:
 
 async def get_audit_logger(session: AsyncSession = Depends(get_db_session)) -> AuditLogger:
     return AuditLogger(session)
+
+
+async def get_current_user_timezone(
+    current_user: Annotated[dict, Depends(get_current_user)],
+    user_repo: Annotated[UserRepository, Depends(get_user_repo)],
+) -> str | None:
+    """Resolve the signed-in user's configured IANA timezone via core dependencies."""
+    user = await user_repo.get_by_id(current_user["id"])
+    return user.timezone if user is not None and user.timezone else None
 
 
 # ---------------------------------------------------------------------------
