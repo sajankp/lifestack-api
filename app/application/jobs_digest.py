@@ -119,7 +119,9 @@ async def budget_guardrails_job(workspace_id: int | None = None) -> None:
         job_name="budget_guardrails_job",
         lock_key=BUDGET_GUARDRAILS_LOCK_KEY,
         workspace_id=workspace_id,
-        process_workspace=lambda s, ws: evaluate_workspace_budget_guardrails(s, ws),
+        process_workspace=lambda s, ws: _job_attr(
+            "evaluate_workspace_budget_guardrails", evaluate_workspace_budget_guardrails
+        )(s, ws),
     )
 
 

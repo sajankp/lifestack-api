@@ -1,5 +1,7 @@
 """Backward-compatible re-export barrel for spending services."""
 
+from datetime import datetime
+
 from app.spending.budget_service import BudgetService
 from app.spending.category_service import (
     DEFAULT_CATEGORIES,
@@ -28,6 +30,7 @@ __all__ = [
     "TagService",
     "TransactionService",
     "add_months",
+    "datetime",
     "merge_budget_intervals",
     "resolve_account_id",
     "resolve_create_account_id",

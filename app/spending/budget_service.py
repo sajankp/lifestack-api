@@ -1,6 +1,7 @@
 """Spending budgets, month status, and pacing."""
 
 import calendar
+import sys
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, time, timedelta
@@ -71,6 +72,12 @@ def _snapshot_budget(budget: SpendingBudget) -> dict:
     if data.get("end_month") is not None:
         data["end_month"] = data["end_month"].isoformat()
     return data
+
+
+def _spending_datetime() -> type[datetime]:
+    """Resolve `datetime` via the `app.spending.service` facade for test patches."""
+    facade = sys.modules.get("app.spending.service")
+    return getattr(facade, "datetime", datetime) if facade is not None else datetime
 
 
 class BudgetService:
@@ -637,7 +644,7 @@ class BudgetService:
         # transaction dated "today" in the owner's zone is not dropped when UTC is still yesterday;
         # the day count below still needs a "today", so it falls back to the UTC date.
         spend_cap = as_of
-        as_of = as_of or datetime.now(UTC).date()
+        as_of = as_of or _spending_datetime().now(UTC).date()
         if as_of < month_start:
             days_elapsed = 0
         elif as_of > month_end:
@@ -777,7 +784,7 @@ class BudgetService:
         spikes may be mandatory/fixed, this heuristic serves as an effective operational proxy in v1
         prior to user-defined category/tag classification rules in future tiers.
         """
-        today = datetime.now(UTC).date()
+        today = _spending_datetime().now(UTC).date()
         month_date = today.replace(day=1) if target_month is None else target_month.replace(day=1)
 
         year = month_date.year

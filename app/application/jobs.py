@@ -58,7 +58,12 @@ from app.application.jobs_finance import (
     recurring_transactions_job,
     weekly_wealth_push_job,
 )
-from app.application.workflows import ingest_fx_rates
+from app.application.workflows import (
+    evaluate_workspace_budget_guardrails,
+    ingest_fx_rates,
+    process_workspace_recurring_todos,
+    process_workspace_recurring_transactions,
+)
 from app.core.constants import ADVISORY_LOCK_BUDGET_GUARDRAILS
 from app.notifications.email import send_email
 from app.notifications.service import NotificationService
@@ -101,6 +106,7 @@ __all__ = [
     "budget_guardrails_job",
     "dashboard_insights_job",
     "email_delivery_job",
+    "evaluate_workspace_budget_guardrails",
     "export_cleanup_job",
     "fx_rate_ingestion_job",
     "import_preview_cleanup_job",
@@ -116,6 +122,8 @@ __all__ = [
     "monthly_summary_job",
     "morning_briefing_job",
     "net_worth_snapshot_job",
+    "process_workspace_recurring_todos",
+    "process_workspace_recurring_transactions",
     "push_delivery_job",
     "recurring_transactions_job",
     "run_workspace_job",

@@ -259,12 +259,18 @@ async def recurring_transactions_job(workspace_id: int | None = None) -> None:
                         if workspace is None or not workspace.is_active:
                             continue
                         count = await asyncio.wait_for(
-                            process_workspace_recurring_transactions(session, workspace),
+                            _job_attr(
+                                "process_workspace_recurring_transactions",
+                                process_workspace_recurring_transactions,
+                            )(session, workspace),
                             timeout=WORKSPACE_EVALUATION_TIMEOUT_SECONDS,
                         )
                         total_generated += count
                         todo_count = await asyncio.wait_for(
-                            process_workspace_recurring_todos(session, workspace),
+                            _job_attr(
+                                "process_workspace_recurring_todos",
+                                process_workspace_recurring_todos,
+                            )(session, workspace),
                             timeout=WORKSPACE_EVALUATION_TIMEOUT_SECONDS,
                         )
                         total_todos_generated += todo_count

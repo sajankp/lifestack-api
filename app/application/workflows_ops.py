@@ -439,7 +439,7 @@ async def deliver_pending_push_notifications(session: AsyncSession, limit: int =
             last_error: str | None = None
             for subscription in subscriptions:
                 result = await asyncio.to_thread(
-                    send_web_push,
+                    _wf_attr("send_web_push", send_web_push),
                     subscription.endpoint,
                     subscription.p256dh,
                     subscription.auth,

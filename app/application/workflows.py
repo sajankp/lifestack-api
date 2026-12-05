@@ -50,6 +50,7 @@ from app.application.workflows_recurring import (
     process_workspace_recurring_transactions,
 )
 from app.notifications.email import send_email
+from app.notifications.push import send_web_push
 
 __all__ = [
     "_BRIEFING_BUDGET_CRITICAL_PCT",
@@ -96,4 +97,5 @@ __all__ = [
     "process_workspace_todo_reminders",
     "purge_resolved_job_failures",
     "send_email",
+    "send_web_push",
 ]
