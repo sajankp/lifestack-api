@@ -26,7 +26,7 @@ _cached_tables: str | None = None
 @pytest.fixture(scope="session")
 def postgres_container():
     """Start the Postgres testcontainer and expose it to the test session."""
-    with PostgresContainer("postgres:15-alpine") as postgres_c:
+    with PostgresContainer("postgres:18-alpine") as postgres_c:
         yield postgres_c
 
 

@@ -4,14 +4,13 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, status
 
-from app.auth.dependencies import get_user_repo
-from app.auth.repository import UserRepository
 from app.config import settings
 from app.core.audit import AuditLogger, date_in_any_window, find_import_revert_windows
 from app.core.cache import ResponseCache
 from app.core.dependencies import (
     get_audit_logger,
     get_current_user,
+    get_current_user_timezone,
     get_current_workspace_id,
     get_finance_account_service,
     get_finance_activity_feed_service,
@@ -521,8 +520,8 @@ async def get_period_change(
         PeriodChangeService, Depends(get_finance_period_change_service)
     ],
     workspace_id: Annotated[int, Depends(get_current_workspace_id)],
-    current_user: Annotated[dict, Depends(get_current_user)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repo)],
+    _user: Annotated[dict, Depends(get_current_user)],
+    tz_name: Annotated[str | None, Depends(get_current_user_timezone)],
     period: Annotated[str | None, Query()] = None,
     from_date: Annotated[date | None, Query(alias="from")] = None,
     to_date: Annotated[date | None, Query(alias="to")] = None,
@@ -535,8 +534,7 @@ async def get_period_change(
             raise ValidationError(detail="Use either period or from/to, not both")
         if period not in PERIOD_DAYS:
             raise ValidationError(detail=f"period must be one of {', '.join(PERIOD_DAYS)}")
-        user = await user_repo.get_by_id(current_user["id"])
-        start, end = resolve_period_window(period=period, tz_name=user.timezone if user else None)
+        start, end = resolve_period_window(period=period, tz_name=tz_name)
     elif from_date is not None and to_date is not None:
         start, end = from_date, to_date
         if start > end:

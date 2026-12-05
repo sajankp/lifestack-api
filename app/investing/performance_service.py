@@ -145,14 +145,20 @@ class PerformanceService:
         })
         sem = asyncio.Semaphore(5)
 
+        # Pre-resolve AMFI codes sequentially on the shared AsyncSession before
+        # running HTTP fetches concurrently under asyncio.gather().
+        mf_symbols = sorted({
+            sym
+            for sym, curr, kind in unique_keys
+            if kind == InstrumentType.mutual_fund.value and curr == "INR"
+        })
+        amfi_codes: dict[str, str | None] = {
+            sym: await self._resolve_amfi_code(sym) for sym in mf_symbols
+        }
+
         async with httpx.AsyncClient(timeout=10.0) as client:
             amfi_navs = (
-                await core_service._fetch_all_amfi_navs(client)
-                if any(
-                    kind == InstrumentType.mutual_fund.value and curr == "INR"
-                    for _, curr, kind in unique_keys
-                )
-                else {}
+                await core_service._fetch_all_amfi_navs(client) if any(amfi_codes.values()) else {}
             )
 
             async def throttled_fetch(
@@ -160,7 +166,7 @@ class PerformanceService:
             ) -> tuple[date, Decimal] | None:
                 async with sem:
                     if instrument_type == InstrumentType.mutual_fund.value and curr == "INR":
-                        code = await self._resolve_amfi_code(sym)
+                        code = amfi_codes.get(sym)
                         if code is None:
                             return None
                         return core_service._get_amfi_nav(code, amfi_navs)

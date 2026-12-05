@@ -14,10 +14,9 @@ from typing import Annotated, Any, NoReturn
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
-from app.auth.dependencies import get_user_repo
-from app.auth.repository import UserRepository
 from app.core.dependencies import (
     get_current_user,
+    get_current_user_timezone,
     get_current_workspace_id,
     get_investing_tax_whatif_service,
 )
@@ -56,11 +55,6 @@ def _raise(exc: WhatIfError) -> NoReturn:
     raise error_cls(detail=exc.message, code=exc.code, **exc.details)
 
 
-async def _timezone_name(user_repo: UserRepository, current_user: dict) -> str | None:
-    user = await user_repo.get_by_id(current_user["id"])
-    return user.timezone if user is not None and user.timezone else None
-
-
 class SimulateSaleRequest(BaseModel):
     """What to sell. ``sale_date`` defaults to today and ``price`` to the latest stored price."""
 
@@ -75,8 +69,8 @@ class SimulateSaleRequest(BaseModel):
 @router.get("/tax/lots")
 async def list_tax_lots(
     workspace_id: Annotated[int, Depends(get_current_workspace_id)],
-    current_user: Annotated[dict, Depends(get_current_user)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repo)],
+    _user: Annotated[dict, Depends(get_current_user)],
+    timezone_name: Annotated[str | None, Depends(get_current_user_timezone)],
     service: Annotated[TaxWhatIfService, Depends(get_investing_tax_whatif_service)],
     holding_id: str,
     account_id: str | None = None,
@@ -95,7 +89,7 @@ async def list_tax_lots(
             workspace_id,
             holding_ref=holding_id,
             account_id=account_id,
-            timezone_name=await _timezone_name(user_repo, current_user),
+            timezone_name=timezone_name,
         )
     except WhatIfError as exc:
         _raise(exc)
@@ -111,8 +105,8 @@ async def list_tax_lots(
 @router.post("/tax/simulate-sale")
 async def simulate_tax_sale(
     workspace_id: Annotated[int, Depends(get_current_workspace_id)],
-    current_user: Annotated[dict, Depends(get_current_user)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repo)],
+    _user: Annotated[dict, Depends(get_current_user)],
+    timezone_name: Annotated[str | None, Depends(get_current_user_timezone)],
     service: Annotated[TaxWhatIfService, Depends(get_investing_tax_whatif_service)],
     payload: SimulateSaleRequest,
 ) -> dict[str, Any]:
@@ -121,7 +115,6 @@ async def simulate_tax_sale(
     Nothing is sold or changed. The tax is incremental: the financial year's estimate with the sale
     minus without it, on top of the gains already realised that year.
     """
-    timezone_name = await _timezone_name(user_repo, current_user)
     try:
         qty = parse_decimal("qty", payload.quantity, allow_zero=False, max_places=8)
         price: Decimal | None = (
@@ -152,8 +145,8 @@ async def simulate_tax_sale(
 @router.get("/tax/harvest-candidates")
 async def list_harvest_candidates(
     workspace_id: Annotated[int, Depends(get_current_workspace_id)],
-    current_user: Annotated[dict, Depends(get_current_user)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repo)],
+    _user: Annotated[dict, Depends(get_current_user)],
+    timezone_name: Annotated[str | None, Depends(get_current_user_timezone)],
     service: Annotated[TaxWhatIfService, Depends(get_investing_tax_whatif_service)],
     stcg_rate_percent: str | None = None,
     limit: int = 50,
@@ -177,7 +170,7 @@ async def list_harvest_candidates(
     report = await service.harvest(
         workspace_id,
         stcg_rate_percent=stcg_value,
-        timezone_name=await _timezone_name(user_repo, current_user),
+        timezone_name=timezone_name,
     )
     return harvest_response(report, limit)
 
@@ -185,8 +178,8 @@ async def list_harvest_candidates(
 @router.get("/tax/opportunities")
 async def list_tax_opportunities(
     workspace_id: Annotated[int, Depends(get_current_workspace_id)],
-    current_user: Annotated[dict, Depends(get_current_user)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repo)],
+    _user: Annotated[dict, Depends(get_current_user)],
+    timezone_name: Annotated[str | None, Depends(get_current_user_timezone)],
     service: Annotated[TaxWhatIfService, Depends(get_investing_tax_whatif_service)],
     limit: int = 10,
 ) -> dict[str, Any]:
@@ -201,7 +194,7 @@ async def list_tax_opportunities(
     report = await service.opportunities(
         workspace_id,
         limit=limit,
-        timezone_name=await _timezone_name(user_repo, current_user),
+        timezone_name=timezone_name,
     )
     return opportunities_response(report)
 
@@ -209,8 +202,8 @@ async def list_tax_opportunities(
 @router.get("/tax/dates")
 async def list_tax_dates(
     workspace_id: Annotated[int, Depends(get_current_workspace_id)],
-    current_user: Annotated[dict, Depends(get_current_user)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repo)],
+    _user: Annotated[dict, Depends(get_current_user)],
+    timezone_name: Annotated[str | None, Depends(get_current_user_timezone)],
     service: Annotated[TaxWhatIfService, Depends(get_investing_tax_whatif_service)],
     horizon_days: int = 90,
 ) -> dict[str, Any]:
@@ -225,6 +218,6 @@ async def list_tax_dates(
     report = await service.tax_dates(
         workspace_id,
         horizon_days=horizon_days,
-        timezone_name=await _timezone_name(user_repo, current_user),
+        timezone_name=timezone_name,
     )
     return tax_dates_response(report)
