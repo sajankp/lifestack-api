@@ -67,11 +67,11 @@ The monorepo contains `lifestack-api` (FastAPI backend), `lifestack-web` (React/
 | Migrations | Alembic |
 | Auth | JWT access + refresh flow (HttpOnly cookies, carried from to-do app) |
 | Password Hashing | pwdlib — Argon2id |
-| JWT Library | python-jose (HS256) |
+| JWT Library | PyJWT (`pyjwt[crypto]`, HS256) |
 | Rate Limiting | slowapi (Redis backend) |
 | Logging | structlog (JSON output, trace/span enrichment) |
 | Security Headers | Custom OWASP middleware (CSP, HSTS, X-Content-Type-Options) |
-| Observability | OpenTelemetry + Prometheus + Jaeger + Loki + Grafana |
+| Observability | In-process Prometheus `/metrics`, OpenTelemetry (optional PostHog OTLP), structlog JSON, external homelab Prometheus + Grafana |
 | Scheduler | APScheduler |
 | Background work | In-process jobs first, DB-backed outbox later if needed |
 | MCP | Implemented optional authenticated adapter; workspace-scoped grants and read/research/write scopes |
@@ -102,20 +102,22 @@ lifestack-api/
 |   |-- config.py
 |   |
 |   |-- core/
-|   |   |-- auth.py              # JWT encode/decode/verify utilities
+|   |   |-- auth.py              # JWT encode/decode/verify utilities (PyJWT HS256 + Argon2id)
 |   |   |-- dependencies.py
 |   |   |-- exceptions.py
+|   |   |-- health.py            # /health, /ready, and bearer-protected /metrics
 |   |   |-- scheduler.py
 |   |   |-- audit.py
-|   |   |-- currency.py           # stateless currency & FX helpers
+|   |   |-- currency.py          # stateless currency & FX helpers
 |   |   `-- database/
 |   |       `-- postgres.py
 |   |
-|   |-- auth/                    # login, register, token refresh endpoints
+|   |-- auth/                    # login, register, token refresh, OAuth linking
 |   |   |-- router.py
 |   |   |-- service.py
 |   |   |-- repository.py
 |   |   |-- models.py
+|   |   |-- oauth.py
 |   |   `-- schemas.py
 |   |
 |   |-- todo/
@@ -128,7 +130,12 @@ lifestack-api/
 |   |
 |   |-- spending/
 |   |   |-- router.py
-|   |   |-- service.py
+|   |   |-- service.py           # compatibility re-export barrel
+|   |   |-- category_service.py  # categories, category groups, tags
+|   |   |-- transaction_service.py
+|   |   |-- budget_service.py    # budgets, monthly summary & spend pacing
+|   |   |-- recurring_service.py
+|   |   |-- kpi_service.py
 |   |   |-- repository.py
 |   |   |-- response_helpers.py  # response schema transformations
 |   |   |-- models.py
@@ -140,6 +147,13 @@ lifestack-api/
 |   |   |-- service.py
 |   |   |-- order_service.py
 |   |   |-- performance_service.py
+|   |   |-- performance_report.py
+|   |   |-- reconciliation.py
+|   |   |-- tax/                 # pure tax computation engine (STCL/LTCL set-off, carry-forward, simulation)
+|   |   |-- tax_service.py
+|   |   |-- tax_whatif_router.py
+|   |   |-- compliance_service.py
+|   |   |-- theme_router.py
 |   |   |-- repository.py
 |   |   |-- response_helpers.py  # response schema transformations
 |   |   |-- models.py
@@ -150,29 +164,24 @@ lifestack-api/
 |   |   |-- router.py
 |   |   `-- schemas.py           # logic lives in application/workflows.py (DashboardSummaryWorkflow)
 |   |
-|   |-- application/
-|   |   |-- workflows.py
-|   |   |-- insights.py
-|   |   `-- jobs.py
-|   |
-|   |-- platform/
-|   |   |-- models.py            # workspace, membership, role models
-|   |   |-- repository.py
-|   |   `-- service.py
-|   |
-|   |-- capture/                 # WebSocket voice agent & Gemini tools
+|   |-- application/             # cross-module workflows, briefings, insights & CLI/scheduler jobs
+|   |-- health/                  # medications, symptoms, logs & flexible measurements/
+|   |-- capture/                 # WebSocket Gemini Live voice agent & domain tool mixins (tools*.py)
+|   |-- mcp/                     # FastMCP server, OAuth/PAT auth, grant repo & 10 domain tool modules (tools/)
+|   |-- observability/           # in-process Prometheus collectors, PostHog OTLP export, db_profile & pg_stat
+|   |-- platform/                # workspace, membership, role models & demo reset
 |   |-- exports/                 # Data export generation
-|   |-- imports/                 # CSV data imports & preview
-|   |-- notifications/           # System notifications & counts
-|   |-- summaries/               # Weekly summaries
-|   |-- finance/                 # Accounts, user settings, & FX rates
-|   |-- cli/                     # CLI administrative tools
+|   |-- imports/                 # CSV/PDF imports (CAMS CAS, Demat CAS, statements) & revert safety
+|   |-- notifications/           # System notifications, web push & Resend email delivery
+|   |-- summaries/               # Weekly & monthly wealth summaries
+|   |-- finance/                 # Accounts, net worth history, activity feed, LRS & FX rates
+|   |-- cli/                     # CLI runner (`python -m app.cli.run --job ...`), push & pg_top_queries
 |   |-- testing/                 # Local mock tools & test hooks
-|   |
-|   |-- ai/          # stage 2
-|   `-- mcp/         # stage 2
+|   `-- tests/
+|       |-- test_module_boundaries.py  # AST guard locking tax purity & cross-domain import ratchet
+|       `-- ...
 |
-|-- alembic/
+|-- alembic/                     # PostgreSQL migrations (`alembic/versions/`)
 |-- docs/
 |-- Dockerfile
 |-- docker-compose.yml
@@ -186,14 +195,16 @@ The most important addition here is `application/`. That is where cross-module w
 
 ## Layering
 
-Each module should keep the simple shape:
+Each module keeps the layered shape (larger domains split `service.py` into focused services behind compatibility facades):
 
 ```text
-router.py      -> request handling and validation
-service.py     -> business logic for that module
-repository.py  -> database access
-database       -> PostgreSQL
+router.py           -> request handling and validation
+*service.py / tax/  -> business logic & pure domain engines
+repository.py       -> database access
+database            -> PostgreSQL
 ```
+
+Domain boundaries are guarded by `app/tests/test_module_boundaries.py`: pure calculation engines such as `app/investing/tax/` cannot import outside `app/core`, `app/investing`, or `app/finance/models`, and existing cross-domain imports are ratcheted via an explicit allowlist so new accidental coupling fails CI.
 
 For concrete code examples of every layer (models, schemas, repository, service, router), see [PATTERNS.md](PATTERNS.md).
 
@@ -520,7 +531,7 @@ AI features are framed as adapters over stable domain services.
 
 ### Stage 2 Design
 
-The to-do app has an existing Gemini voice WebSocket proxy, but its architecture (direct WebSocket passthrough to a single provider) may not be the best pattern for Lifestack's multi-module scope. AI integration in Lifestack should be reconsidered with a proper adapter design:
+MCP (`app/mcp/`, 79 tools across 10 domain modules) and the Gemini Live voice agent (`app/capture/`) already run as adapters over domain services and application workflows. Broader provider-agnostic AI routing and web chat UI remain Stage 2 extensions following the same adapter pattern:
 
 ```text
 chat or MCP request
@@ -533,13 +544,13 @@ This means:
 - chat does not own business logic
 - MCP does not bypass validation rules
 - adding or removing AI later does not damage the core product
-- AI adapter should be provider-agnostic, not coupled to a single vendor
+- future standalone AI adapters stay provider-agnostic rather than coupling to a single vendor
 
 ### README guidance
 
 The README should say:
-- AI chat is planned for stage 2
-- MCP tools are implemented in `app/mcp/server.py` and reuse domain services
+- standalone AI chat UI and multi-provider adapters are planned for stage 2
+- MCP tools are implemented in `app/mcp/server.py` (`app/mcp/tools/*.py`) and reuse domain services
 - auth lives in `app/mcp/auth.py`/`security.py`; grants are persisted and revocable
 - `mcp:read`, `mcp:research`, and `mcp:write` remain separate capabilities
 
@@ -565,13 +576,14 @@ That removes confusion for readers and makes the project look more disciplined.
 ```text
 lifestack-web/
 |-- src/
-|   |-- shared/
-|   |-- auth/
-|   |-- dashboard/
-|   |-- todo/
-|   |-- spending/
-|   |-- investing/
-|   `-- chat/      # stage 2
+|   |-- components/   # shared UI + domain modules (finance, investing, settings, todo, dashboard, ui)
+|   |-- pages/        # Today, Money, Investments, Tasks, Health, Settings, auth/OAuth
+|   |-- services/     # typed API clients with Zod runtime schema parsing
+|   |-- hooks/        # TanStack Query & workspace/profile hooks
+|   |-- lib/          # queryKeys, analytics, chart helpers
+|   |-- store/        # Zustand client/auth/workspace/capture state
+|   |-- types/        # domain contracts & Zod validators
+|   `-- utils/        # formatting, currency, recurrence, date/timezone helpers
 `-- public/
 ```
 
@@ -597,74 +609,43 @@ services:
 
 That is enough for the personal OS core.
 
-### Observability Stack (Carried from To-Do)
+### Production Observability Footprint (`spec-110`, `spec-112`)
 
-The to-do app has a proven observability setup that should be carried forward:
-
-```yaml
-services:
-  otel-collector:
-    image: otel/opentelemetry-collector:latest
-    # Receives traces/metrics from the API, forwards to backends
-
-  jaeger:
-    image: jaegertracing/all-in-one:latest
-    # Distributed tracing UI
-
-  prometheus:
-    image: prom/prometheus:latest
-    # Metrics scraping from /metrics endpoint
-
-  loki:
-    image: grafana/loki:latest
-    # Log aggregation
-
-  grafana:
-    image: grafana/grafana:latest
-    # Unified dashboards for traces, metrics, and logs
-```
-
-See the to-do app's `docker-compose.yml` for the full working configuration.
+On the 1 GB Oracle Free Tier VM, `docker-compose.prod.yml` intentionally runs **no** in-host APM containers (no Jaeger, Loki, Prometheus, or Grafana sidecars on the API host):
+- All API/DB/HTTP/MCP/capture/scheduler/host metrics are collected in-process in `app/observability/` using `prometheus_client` and exposed via bearer-protected `/metrics`.
+- Homelab Prometheus scrapes `/metrics` externally over TLS/Cloudflare Access, feeding external Grafana dashboards.
+- PostgreSQL enables `pg_stat_statements` (`shared_preload_libraries=pg_stat_statements`) and containers use bounded `json-file` log rotation (`max-size: 10m`, `max-file: 3`).
+- Optional OpenTelemetry trace/log export targets PostHog OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` / `POSTHOG_API_KEY` are configured (lazy-imported at startup to save ~7 MB resident RAM when disabled).
 
 ### Redis
 
-Redis is included from stage 1 as the backend for rate limiting. It also serves as the foundation for future needs:
-- distributed rate limiting (stage 1)
-- worker queues (when needed)
-- cache invalidation (when needed)
-- pub/sub fan-out (when needed)
+Redis is included from stage 1 as the backend for rate limiting (`slowapi`), read caching for dashboard/net-worth aggregations (`spec-087`), and MCP OAuth short-lived tokens. It can also support worker queues or pub/sub fan-out if ever needed later.
 
 ---
 
 ## Observability
 
-All observability patterns are carried forward from the to-do app.
+Observability is implemented in `app/observability/` to stay memory-bounded while giving full query and request visibility (`spec-081`, `spec-082`, `spec-110`, `spec-112`).
 
 ### Metrics
 
-- `prometheus-fastapi-instrumentator` auto-instruments all routes
-- `/metrics` endpoint protected by bearer token or dev-mode access
-- Custom metrics for business events (logins, registrations, todos created/completed/deleted, DB query duration)
+- In-process `prometheus_client` collectors in `app/observability/request_metrics.py`, `pool_metrics.py`, `scheduler_metrics.py`, `mcp_metrics.py`, and `host_metrics.py`
+- `/metrics` endpoint protected by bearer token (`METRICS_TOKEN`)
+- Histograms for HTTP duration by route template (`lifestack_http_request_duration_seconds`), per-request SQL query count and duration (`lifestack_http_request_db_queries`, `lifestack_http_request_db_seconds`), slow query counter (`lifestack_db_slow_queries_total`), and voice/MCP tool durations
 
-### Tracing
+### Tracing & Exception Tracking
 
-- OpenTelemetry instrumentation for FastAPI and the database driver
-- OTLP HTTP export to the collector when `OTEL_EXPORTER_OTLP_ENDPOINT` is configured
-- Trace context propagated through all layers
+- Lazy OpenTelemetry instrumentation (`FastAPI`, `SQLAlchemy`, `HTTPX`) plus redacted log export (`app/observability/otel_redaction.py`, `log_export.py`) to PostHog OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is configured
+- PostHog client (`app/observability/posthog_client.py`) for structured product/exception capture when `POSTHOG_API_KEY` is configured
 
-### Logging
+### Logging & DB Profiling
 
-- structlog with JSON output for machine parseability
-- Middleware enriches every log entry with `trace_id` and `span_id`
-- Configurable log level via `LOG_LEVEL` environment variable
-- Request/response logging with timing and status codes
+- `structlog` with JSON output, trace/span enrichment, and slow-query visibility (`app/core/database/slow_query.py`, `app/observability/db_profile.py`)
+- `app/observability/pg_stat.py` and `python -m app.cli.pg_top_queries` for querying `pg_stat_statements`
 
 ### Dashboards
 
-Grafana unifies all three signals:
-- Prometheus for metrics and alerting
-- Jaeger for distributed trace exploration
-- Loki for log search with trace correlation
+Homelab Prometheus + Grafana unify the scraped `/metrics` time series externally without consuming RAM on the production VM.
 
 ---
 
@@ -861,6 +842,11 @@ This balances developer velocity (fast push feedback) with release confidence (f
 | Category delete/merge + category groups + recurring date-ranged budgets (Spec 062, 064) | ✅ Done |
 | Net worth history — daily snapshot job + stacked-area history chart (Spec 065) | ✅ Done |
 | Security identity resolution & reference data — bundled reference dataset, identifier mandate, editable instrument fields, Holdings/Analytics edit modals (Spec 083 / web Spec 010) | ✅ Done |
+| Caching, scheduler hardening & Health V1 — Redis dashboard/net-worth cache, IST-morning DAG schedule, job retries + dead letter ledger, OAuth linking, user timezone (Specs 084–092) | ✅ Done |
+| Voice correction, MCP research & agent operations, periodic summaries & unified money flow — activity feed, spend pacing, dividend credit flexibility (Specs 093–097) | ✅ Done |
+| Capital gains tax engine, look-through sector/theme exposure, LRS/FX audit, Halal compliance, report history & global constituent isolation (Specs 098–108) | ✅ Done |
+| Voice turn telemetry, low-RAM Prometheus + `pg_stat_statements` observability, flexible health measurements & product reshape — Today/Money/Investments, STCL/LTCL set-off & carry-forward, budget rule & actionable push (Specs 109–115) | ✅ Done |
+| AST module-boundary ratchet (`test_module_boundaries.py`), `PerformanceService` session-concurrency fix & domain service splits (`spending/*_service.py`, `capture/tools*.py`) | ✅ Done |
 
 ### Phase 2 - AI and Integrations
 - design AI adapter architecture (provider-agnostic)
@@ -889,19 +875,21 @@ The following production-ready patterns are proven in the existing to-do app and
 | Rate limiting | slowapi with Redis backend | ✅ Carry forward |
 | Security headers | OWASP middleware (CSP, HSTS, X-Frame-Options) | ✅ Carry forward |
 | Structured logging | structlog with trace/span enrichment | ✅ Carry forward |
-| Metrics | Prometheus + custom business metrics | ✅ Carry forward |
-| Tracing | OpenTelemetry (FastAPI + DB driver) | ✅ Carry forward |
-| Log aggregation | Loki integration | ✅ Carry forward |
-| Dashboards | Grafana (traces + metrics + logs) | ✅ Carry forward |
+| Metrics | In-process `prometheus_client` (`/metrics`) + custom histograms/counters | ✅ Implemented |
+| Tracing | OpenTelemetry (FastAPI + SQLAlchemy + HTTPX) to PostHog OTLP (optional) | ✅ Implemented |
+| Log aggregation | Bounded container `json-file` logs + optional PostHog OTLP log export | ✅ Implemented |
+| Dashboards | External homelab Prometheus + Grafana scraping `/metrics` | ✅ Implemented |
 | CORS | Configurable origins with sanitization | ✅ Carry forward |
 | Health checks | Liveness + readiness probes | ✅ Carry forward |
-| Metrics auth | Bearer token or dev-mode for `/metrics` | ✅ Carry forward |
+| Metrics auth | Bearer token for `/metrics` | ✅ Carry forward |
 
 **Not carried forward:**
 - bcrypt legacy hashing — new project, Argon2id only
+- In-host Jaeger/Loki/Prometheus/Grafana containers — replaced by in-process metrics scraped externally from homelab so production fits cleanly on a 1 GB VM
 
 **Implemented in Phase 1 (not deferred):**
-- Gemini voice/capture agent (Spec 021) — WebSocket-based voice agent with tool calling is implemented in `app/capture/`. Stage 2 will add a provider-agnostic AI adapter architecture on top of the existing capture surface.
+- Gemini voice/capture agent (Spec 021–109) — WebSocket-based voice agent with tool calling (`app/capture/tools*.py`) and eval scoring.
+- Authenticated MCP server (`app/mcp/`, 79 tools across 10 modules) with persisted/revocable grants and `mcp:read` / `mcp:research` / `mcp:write` scopes.
 
 **What changes in migration:**
 - Database switches from MongoDB to PostgreSQL
@@ -936,7 +924,7 @@ For this project, the right architecture is:
 - PostgreSQL as the source of truth
 - Redis for rate limiting from stage 1
 - scheduler plus direct workflows for stage 1
-- full observability stack (OTel + Prometheus + Jaeger + Loki + Grafana) from day one
+- lightweight in-process observability (`/metrics` scraped by homelab Prometheus/Grafana, `pg_stat_statements`, optional PostHog OTLP) sized for a 1 GB VM
 - security middleware (OWASP headers, rate limiting, CSRF) from day one
 - API versioning (`/v1/`) and RFC 7807 error responses from day one
 - CI gates (unit on push, integration on PR, E2E on merge) from day one
