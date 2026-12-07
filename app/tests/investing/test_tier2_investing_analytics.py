@@ -1,10 +1,11 @@
 import uuid
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from app.finance.models import Account
 from app.investing.models import (
     Company,
     Dividend,
@@ -310,3 +311,197 @@ async def test_constituent_quarterly_staleness_threshold():
     # Since staleness threshold is 90 days (1 quarter), 60d snapshot should NOT trigger stale warning
     assert res.staleness_days == 90
     assert not any("Stale constituent snapshot" in w for w in res.warnings)
+
+
+@pytest.mark.asyncio
+async def test_allocation_breakdown_multicurrency_defaults_to_inr_and_filters_cash_by_as_of():
+    """Without reporting currency, multi-currency allocation uses INR and respects as_of for cash."""
+    holding_repo = MagicMock()
+    holding_repo.session = AsyncMock()
+    cash_repo = MagicMock()
+    holding_price_repo = MagicMock()
+    snapshot_repo = MagicMock()
+    instrument_repo = MagicMock()
+    account_repo = MagicMock()
+    fx_rate_repo = MagicMock()
+    finance_setting_repo = MagicMock()
+    finance_setting_repo.get_by_workspace = AsyncMock(return_value=None)
+
+    account = Account(
+        id=10,
+        workspace_id=1,
+        name="Brokerage",
+        account_type="brokerage",
+        currency="USD",
+        is_active=True,
+    )
+    account_repo.list_workspace_accounts = AsyncMock(return_value=([account], 1))
+
+    h_usd = Holding(
+        id=1,
+        workspace_id=1,
+        account_id=10,
+        instrument_id=101,
+        symbol="AAPL",
+        quantity=Decimal("1"),
+        cost_basis=Decimal("100"),
+        avg_cost=Decimal("100"),
+        currency="USD",
+    )
+    h_gbp = Holding(
+        id=2,
+        workspace_id=1,
+        account_id=10,
+        instrument_id=102,
+        symbol="VOD",
+        quantity=Decimal("1"),
+        cost_basis=Decimal("100"),
+        avg_cost=Decimal("100"),
+        currency="GBP",
+    )
+    holding_repo.get_all = AsyncMock(return_value=([h_usd, h_gbp], 2))
+    cash_repo.get_latest_per_account_currency = AsyncMock(return_value=[])
+
+    p1 = MagicMock()
+    p1.unit_price = Decimal("100")
+    p2 = MagicMock()
+    p2.unit_price = Decimal("100")
+    holding_price_repo.latest_prices_on_or_before_bulk = AsyncMock(return_value={1: p1, 2: p2})
+
+    inst1 = Instrument(
+        id=101,
+        workspace_id=1,
+        symbol="AAPL",
+        name="Apple",
+        instrument_type="stock",
+        company_id=None,
+    )
+    inst2 = Instrument(
+        id=102,
+        workspace_id=1,
+        symbol="VOD",
+        name="Vodafone",
+        instrument_type="stock",
+        company_id=None,
+    )
+    instrument_repo.get_by_ids = AsyncMock(return_value={101: inst1, 102: inst2})
+
+    fx_usd = MagicMock()
+    fx_usd.rate = Decimal("80")
+    fx_usd.as_of = datetime(2026, 9, 12, tzinfo=UTC)
+    fx_gbp = MagicMock()
+    fx_gbp.rate = Decimal("100")
+    fx_gbp.as_of = datetime(2026, 9, 12, tzinfo=UTC)
+    fx_rate_repo.get_latest_rates_for_pairs = AsyncMock(
+        return_value={("USD", "INR"): fx_usd, ("GBP", "INR"): fx_gbp}
+    )
+
+    service = PerformanceService(
+        holding_repo=holding_repo,
+        cash_repo=cash_repo,
+        holding_price_repo=holding_price_repo,
+        snapshot_repo=snapshot_repo,
+        instrument_repo=instrument_repo,
+        account_repo=account_repo,
+        fx_rate_repo=fx_rate_repo,
+        finance_setting_repo=finance_setting_repo,
+    )
+    as_of = date(2026, 9, 13)
+    res = await service.get_allocation_breakdown(workspace_id=1, as_of=as_of)
+
+    assert res.currency == "INR"
+    assert res.total_portfolio_value == Decimal("18000.00")
+    assert any("INR" in w for w in res.warnings)
+    _, kwargs = cash_repo.get_latest_per_account_currency.call_args
+    assert kwargs.get("as_of") is not None
+
+
+@pytest.mark.asyncio
+async def test_exposure_analytics_single_snapshot_scales_weights_and_excludes_placeholders():
+    """Exposure picks single newest snapshot, caps weights > 1, excludes OTHER-, and keeps stale funds."""
+    holding_repo = MagicMock()
+    h = Holding(
+        id=1,
+        workspace_id=1,
+        account_id=10,
+        instrument_id=101,
+        symbol="VOO",
+        quantity=Decimal("10"),
+        cost_basis=Decimal("1000.00"),
+        avg_cost=Decimal("100.00"),
+        currency="USD",
+    )
+    holding_repo.get_all = AsyncMock(return_value=([h], 1))
+    price_repo = MagicMock()
+    price = MagicMock()
+    price.unit_price = Decimal("100.00")
+    price_repo.latest_prices_on_or_before_bulk = AsyncMock(return_value={1: price})
+
+    inst = Instrument(
+        id=101,
+        workspace_id=1,
+        symbol="VOO",
+        name="Vanguard 500",
+        instrument_type=InstrumentType.etf.value,
+        company_id=None,
+    )
+    instrument_repo = MagicMock()
+    instrument_repo.get_by_ids = AsyncMock(return_value={101: inst})
+    instrument_repo.get_by_symbols = AsyncMock(return_value={})
+
+    c_aapl = Company(id=201, public_id=uuid.uuid4(), workspace_id=1, name="Apple", ticker="AAPL")
+    c_other = Company(
+        id=202, public_id=uuid.uuid4(), workspace_id=1, name="Other Holdings", ticker="OTHER-VOO"
+    )
+    company_repo = MagicMock()
+    company_repo.get_by_ids = AsyncMock(return_value={201: c_aapl, 202: c_other})
+
+    as_of = date(2026, 9, 13)
+    # Two snapshots on same stale date: newer fetched_at (factsheet) sums to 1.2 (> 1) and includes OTHER-VOO.
+    older = InstrumentConstituent(
+        id=1,
+        instrument_id=101,
+        constituent_company_id=201,
+        weight=Decimal("0.5"),
+        as_of_date=date(2026, 1, 1),
+        fetched_at=datetime(2026, 1, 2, tzinfo=UTC),
+        source="old_src",
+    )
+    newer_aapl = InstrumentConstituent(
+        id=2,
+        instrument_id=101,
+        constituent_company_id=201,
+        weight=Decimal("0.9"),
+        as_of_date=date(2026, 1, 1),
+        fetched_at=datetime(2026, 1, 5, tzinfo=UTC),
+        source="new_src",
+    )
+    newer_other = InstrumentConstituent(
+        id=3,
+        instrument_id=101,
+        constituent_company_id=202,
+        weight=Decimal("0.3"),
+        as_of_date=date(2026, 1, 1),
+        fetched_at=datetime(2026, 1, 5, tzinfo=UTC),
+        source="new_src",
+    )
+    constituent_repo = MagicMock()
+    constituent_repo.get_latest_on_or_before_many = AsyncMock(
+        return_value={101: [older, newer_aapl, newer_other]}
+    )
+
+    service = ExposureAnalyticsService(
+        holding_repo=holding_repo,
+        instrument_repo=instrument_repo,
+        company_repo=company_repo,
+        constituent_repo=constituent_repo,
+        holding_price_repo=price_repo,
+    )
+
+    res = await service.exposure(workspace_id=1, as_of=as_of)
+
+    # Stale snapshot is still decomposed with a staleness warning; weights total 1.2 so scaled by 1/1.2.
+    assert any("Stale constituent snapshot" in w for w in res.warnings)
+    assert [row.company_ticker for row in res.exposure] == ["AAPL"]
+    # 1000 * (0.9 / 1.2) = 750.00
+    assert res.exposure[0].lookthrough_exposure == Decimal("750.00")

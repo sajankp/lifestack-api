@@ -145,3 +145,13 @@ class TestResolveOrCreateCompany:
 
         assert resolved is not existing
         assert resolved.country_code == "IN"
+
+    async def test_new_company_normalizes_country_code(self) -> None:
+        session = _session_with_candidates([])
+        repo = CompanyRepository(session)
+
+        resolved = await repo.resolve_or_create_company(
+            1, name="Normalized Co", ticker="NRM", country_code=" us "
+        )
+
+        assert resolved.country_code == "US"

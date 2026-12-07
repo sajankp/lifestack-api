@@ -1,3 +1,4 @@
+import re
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -19,6 +20,19 @@ from app.investing.tax.lock_in import suggested_lock_in_months
 from app.spending.schemas import SourceMetadataResponse
 
 DIVIDEND_INCOME_TYPES = ("dividend", "interest", "coupon")
+_ISO2_COUNTRY_CODE_RE = re.compile(r"^[A-Z]{2}$")
+
+
+def normalize_country_code_iso2(value: str | None) -> str | None:
+    """Normalise an optional 2-letter ISO country code, rejecting invalid codes."""
+    if value is None:
+        return None
+    cleaned = value.strip().upper()
+    if not cleaned:
+        return None
+    if not _ISO2_COUNTRY_CODE_RE.match(cleaned):
+        raise ValueError("country_code must be a 2-letter ISO code (e.g. IN, US)")
+    return cleaned
 
 
 class HoldingUpdate(BaseModel):
@@ -336,6 +350,7 @@ class InstrumentConstituentCreate(BaseModel):
     company_exchange: str | None = Field(default=None, min_length=1, max_length=50)
     sector: str | None = Field(default=None, min_length=1, max_length=100)
     industry: str | None = Field(default=None, min_length=1, max_length=100)
+    country_code: str | None = Field(default=None, max_length=10)
     weight: Decimal = Field(..., gt=0, le=1, decimal_places=8)
 
     @field_validator("company_ticker", "company_isin", "company_exchange")
@@ -349,6 +364,11 @@ class InstrumentConstituentCreate(BaseModel):
         # Blank / whitespace-only means "not provided"; GICS names are
         # canonicalised so case variants never split an allocation bucket.
         return normalise_sector(value)
+
+    @field_validator("country_code")
+    @classmethod
+    def normalize_constituent_country(cls, value: str | None) -> str | None:
+        return normalize_country_code_iso2(value)
 
     @model_validator(mode="after")
     def require_an_identifier(self) -> "InstrumentConstituentCreate":
@@ -386,6 +406,7 @@ class InstrumentConstituentResponse(BaseModel):
     company_ticker: str | None
     sector: str | None = None
     industry: str | None = None
+    country_code: str | None = None
     weight: Decimal
     as_of_date: date
     source: str
@@ -957,9 +978,7 @@ class CompanySectorRow(BaseModel):
     @field_validator("country_code")
     @classmethod
     def _upper_country(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return value.strip().upper() or None
+        return normalize_country_code_iso2(value)
 
     @model_validator(mode="after")
     def _require_sector_and_one_key(self) -> "CompanySectorRow":

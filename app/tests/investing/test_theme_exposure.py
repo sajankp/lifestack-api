@@ -103,6 +103,13 @@ def test_country_label_is_unknown_without_country_or_isin() -> None:
     assert country_label(company) == UNKNOWN_COUNTRY
 
 
+def test_country_label_normalizes_whitespace_and_case() -> None:
+    assert country_label(Company(id=1, name="Acme", country_code=" us ", isin=None)) == "US"
+    assert (
+        country_label(Company(id=2, name="Acme2", country_code="   ", isin="INE040A01034")) == "IN"
+    )
+
+
 def test_plan_deployment_proportional_capped_and_exact():
     plan = ThemeExposureService._plan_deployment
     # Cash covers everything: capped at shortfall, rest left over.

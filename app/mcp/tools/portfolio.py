@@ -375,6 +375,7 @@ def register(mcp: FastMCP) -> None:
                     if company is not None:
                         data["company_sector"] = company.sector
                         data["company_industry"] = company.industry
+                        data["company_country_code"] = company.country_code
                 if raw is not None:
                     _add_holding_reporting_valuation(
                         data,

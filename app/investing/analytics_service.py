@@ -157,18 +157,22 @@ class ConstituentService:
         *,
         overwrite_existing: bool,
     ) -> Company:
-        """Propagate a constituent row's sector/industry onto its company.
+        """Propagate a constituent row's sector/industry/country onto its company.
 
         An empty company value is filled; an already-set value changes only
         with ``overwrite_existing`` (so a later snapshot from another source
-        cannot clobber a sector set directly). A global company is never
+        cannot clobber a value set directly). A global company is never
         edited in place: it is forked into a workspace copy first, and only
         when a change is actually going to be made.
         """
 
         def wanted(current: Company) -> dict[str, str]:
             changes: dict[str, str] = {}
-            for field, value in (("sector", item.sector), ("industry", item.industry)):
+            for field, value in (
+                ("sector", item.sector),
+                ("industry", item.industry),
+                ("country_code", item.country_code),
+            ):
                 existing = getattr(current, field)
                 if value is None or existing == value:
                     continue
@@ -221,6 +225,7 @@ class ConstituentService:
                     company_ticker=company.ticker,
                     sector=company.sector,
                     industry=company.industry,
+                    country_code=company.country_code,
                     weight=row.weight,
                     as_of_date=row.as_of_date,
                     source=row.source,
@@ -378,6 +383,8 @@ class ExposureAnalyticsService:
         )
 
         for h in holdings:
+            if self._PLACEHOLDER_SYMBOL_RE.match(h.symbol):
+                continue
             instrument = None
             if h.instrument_id is not None:
                 instrument = instruments_by_id.get(h.instrument_id)
@@ -435,27 +442,35 @@ class ExposureAnalyticsService:
 
             decomposable += 1
             decomposable_value += value
-            rows = constituents_by_instrument.get(instrument.id, [])  # type: ignore[arg-type]
-            if not rows:
+            all_rows = constituents_by_instrument.get(instrument.id, [])  # type: ignore[arg-type]
+            if not all_rows:
                 warnings.append(f"No constituent snapshot for {display_name}")
                 continue
+            rows = self._pick_single_snapshot(all_rows)
             snapshot_date = rows[0].as_of_date
             if (as_of - snapshot_date).days > self.staleness_window_days:
                 warnings.append(f"Stale constituent snapshot for {display_name}")
-                continue
+            weight_sum = sum((r.weight for r in rows), Decimal("0"))
+            scale = Decimal("1")
+            if weight_sum > Decimal("1"):
+                scale = Decimal("1") / weight_sum
+                if weight_sum > Decimal("1.0001"):
+                    warnings.append(
+                        f"Constituent weights for {display_name} total {weight_sum}; scaled down to 1"
+                    )
             decomposed += 1
             decomposed_value += value
             for row in rows:
                 lookthrough[row.constituent_company_id] = lookthrough.get(
                     row.constituent_company_id, Decimal("0")
-                ) + (value * row.weight)
+                ) + (value * row.weight * scale)
 
         company_ids = sorted(set(direct.keys()) | set(lookthrough.keys()))
         companies_by_id = await self.company_repo.get_by_ids(company_ids)
         rows: list[ExposureCompanyRow] = []
         for cid in company_ids:
             company = companies_by_id.get(cid)
-            if company is None:
+            if company is None or self._is_placeholder_company(company):
                 continue
             rows.append(
                 ExposureCompanyRow(
@@ -556,6 +571,29 @@ class ExposureAnalyticsService:
     # ------------------------------------------------------------------
 
     _PLACEHOLDER_SYMBOL_RE = re.compile(r"^OTHER-", re.IGNORECASE)
+
+    @classmethod
+    def _is_placeholder_company(cls, company: Company) -> bool:
+        return bool(company.ticker and cls._PLACEHOLDER_SYMBOL_RE.match(company.ticker)) or bool(
+            cls._PLACEHOLDER_SYMBOL_RE.match(company.name or "")
+        )
+
+    @staticmethod
+    def _pick_single_snapshot(
+        rows: Sequence[InstrumentConstituent],
+    ) -> list[InstrumentConstituent]:
+        """Keep only the single newest snapshot by ``(as_of_date, fetched_at, source)``."""
+        if len(rows) <= 1:
+            return list(rows)
+        min_dt = datetime.min.replace(tzinfo=UTC)
+
+        def snap_key(row: InstrumentConstituent) -> tuple[date, datetime, str]:
+            fetched = getattr(row, "fetched_at", None) or min_dt
+            return (row.as_of_date, fetched, row.source or "")
+
+        best = max(rows, key=snap_key)
+        best_id = (best.as_of_date, getattr(best, "fetched_at", None) or min_dt, best.source or "")
+        return [r for r in rows if snap_key(r) == best_id]
 
     async def sector_allocation(
         self,

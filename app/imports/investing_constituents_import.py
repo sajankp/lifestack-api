@@ -71,6 +71,28 @@ class ReferenceLookup:
             return "unresolved"
         return "unresolved"
 
+    def country_code_for(
+        self, *, isin: str | None, ticker: str | None, exchange: str | None = None
+    ) -> str | None:
+        if isin:
+            row = self.by_isin.get(isin.strip().upper())
+            if row and row.country_code:
+                return row.country_code.strip().upper() or None
+        if ticker:
+            candidates = self.by_ticker.get(ticker.strip().upper(), [])
+            if exchange:
+                for candidate in candidates:
+                    if candidate.exchange == exchange and candidate.country_code:
+                        return candidate.country_code.strip().upper() or None
+            codes = {
+                code
+                for c in candidates
+                if c.country_code and (code := c.country_code.strip().upper())
+            }
+            if len(codes) == 1:
+                return next(iter(codes))
+        return None
+
 
 TEMPLATE_ROW = "UMMA,Apple Inc,,AAPL,,0.082,2026-06-14"
 
@@ -107,6 +129,7 @@ class CompanyIdentityCache:
     by_isin: dict[str, Company] = field(default_factory=dict)
     by_ticker: dict[str, Company] = field(default_factory=dict)
     by_name: dict[str, Company] = field(default_factory=dict)
+    reference_lookup: ReferenceLookup | None = None
 
     def resolve(self, *, name: str, ticker: str | None, isin: str | None) -> Company | None:
         if isin:
@@ -316,7 +339,29 @@ async def prepare_constituents_commit(
         .scalars()
         .all()
     )
-    cache = CompanyIdentityCache()
+    isins = {
+        row.payload_json["company_isin"].strip().upper()
+        for row in preview_rows
+        if row.payload_json.get("company_isin")
+    }
+    tickers = {
+        row.payload_json["company_ticker"].strip().upper()
+        for row in preview_rows
+        if row.payload_json.get("company_ticker")
+    }
+    ref_rows: list[ReferenceSecurity] = []
+    if isins or tickers:
+        filters = []
+        if isins:
+            filters.append(ReferenceSecurity.isin.in_(isins))
+        if tickers:
+            filters.append(ReferenceSecurity.ticker.in_(tickers))
+        stmt = select(ReferenceSecurity).where(
+            filters[0] if len(filters) == 1 else (filters[0] | filters[1])
+        )
+        ref_rows = list((await session.execute(stmt)).scalars().all())
+
+    cache = CompanyIdentityCache(reference_lookup=ReferenceLookup.build(ref_rows))
     for company in company_rows:
         cache.register(company)
     return cache
@@ -389,11 +434,21 @@ async def commit_constituents_chunk(
             isin=p.get("company_isin"),
         ):
             continue
+        country_code = (
+            company_cache.reference_lookup.country_code_for(
+                isin=p.get("company_isin"),
+                ticker=p.get("company_ticker"),
+                exchange=p.get("company_exchange"),
+            )
+            if company_cache.reference_lookup is not None
+            else None
+        )
         company = Company(
             workspace_id=workspace_id,
             name=company_name_raw,
             ticker=p.get("company_ticker") or None,
             isin=p.get("company_isin") or None,
+            country_code=country_code,
         )
         session.add(company)
         company_cache.register(company)

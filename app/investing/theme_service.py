@@ -94,8 +94,11 @@ def country_label(company: Company) -> str:
     ``company`` may be a plain object (e.g. a test namespace) without an
     ``isin`` attribute — fall back gracefully in that case.
     """
+    code = (getattr(company, "country_code", None) or "").strip().upper()
+    if code:
+        return code
     isin = getattr(company, "isin", None)
-    return company.country_code or isin_to_country_code(isin) or UNKNOWN_COUNTRY
+    return isin_to_country_code(isin) or UNKNOWN_COUNTRY
 
 
 MAX_NEW_CASH = Decimal("1000000000000")  # 1e12 - sanity bound, not a business rule

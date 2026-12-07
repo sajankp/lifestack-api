@@ -5,7 +5,7 @@ Drives the real ``set_company_sector`` / ``get_investment_sector_allocation`` /
 """
 
 import uuid
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock
 
@@ -17,7 +17,13 @@ from app.auth.repository import UserRepository
 from app.config import settings
 from app.core.database import postgres
 from app.investing.company_sector_service import SectorRowError
-from app.investing.models import Company, Holding, Instrument, InstrumentConstituent
+from app.investing.models import (
+    Company,
+    Holding,
+    Instrument,
+    InstrumentConstituent,
+    ReferenceSecurity,
+)
 from app.investing.repository import CompanyRepository
 from app.mcp.server import create_mcp_server
 from app.platform.models import Workspace
@@ -610,8 +616,8 @@ async def test_set_company_details_rename_and_isin_confirmed(client, tools, monk
     )
     assert res["status"] == "success", res
     assert res["changed"] is True
-    assert res["before"] == {"name": "Old Name", "isin": None}
-    assert res["after"] == {"name": "New Name", "isin": "USNEW0000001"}
+    assert res["before"] == {"name": "Old Name", "isin": None, "country_code": None}
+    assert res["after"] == {"name": "New Name", "isin": "USNEW0000001", "country_code": None}
     async with postgres.async_session_maker() as session:
         row = await session.get(Company, company.id)
         assert row.name == "New Name"
@@ -715,4 +721,183 @@ async def test_set_company_details_idempotent_noop(client, tools, monkeypatch):
     )
     assert res["status"] == "success", res
     assert res["changed"] is False
-    assert res["before"] == res["after"] == {"name": "Same Name", "isin": "USSAME0000001"}
+    assert (
+        res["before"]
+        == res["after"]
+        == {"name": "Same Name", "isin": "USSAME0000001", "country_code": None}
+    )
+
+
+@pytest.mark.asyncio
+async def test_set_company_details_updates_country_code_and_forks_global(
+    client, tools, monkeypatch
+):
+    brokerage = await _register(client, "company-details-country")
+    ws = (await _workspace_ids())[0]
+    async with postgres.async_session_maker() as session:
+        user_id = await _registered_user_id(session, "company-details-country@example.com")
+    monkeypatch.setattr("app.mcp.security.authorize_workspace", AsyncMock(return_value=user_id))
+
+    global_id, _ = await _make_global_stock("GLBT", "USGLBT0000001")
+    await _buy(client, brokerage, "GLBT", "5", "100.00")
+    async with postgres.async_session_maker() as session:
+        global_company = await session.get(Company, global_id)
+        public_id = str(global_company.public_id)
+
+    res = await tools["set_company_details"](
+        workspace_id=ws,
+        company_public_id=public_id,
+        country_code=" us ",
+        confirmed=True,
+    )
+    assert res["status"] == "success", res
+    assert res["forked_from_global"] is True
+    assert res["changed"] is True
+    assert res["after"]["country_code"] == "US"
+
+    async with postgres.async_session_maker() as session:
+        global_row = await session.get(Company, global_id)
+        assert global_row.country_code is None  # global untouched
+
+    listing = await tools["list_investment_holdings"](workspace_id=ws, limit=50)
+    assert listing["items"][0]["company_country_code"] == "US"
+
+
+@pytest.mark.asyncio
+async def test_reference_security_country_code_propagates_on_company_creation(client, tools):
+    brokerage = await _register(client, "ref-country-prop")
+    ws = (await _workspace_ids())[0]
+    async with postgres.async_session_maker() as session:
+        session.add(
+            ReferenceSecurity(
+                isin="US67066G1040",
+                ticker="NVDA",
+                exchange="XNAS",
+                security_type="stock",
+                name="NVIDIA Corp",
+                aliases=[],
+                country_code="US",
+                source="bundled:manual",
+                fetched_at=datetime.now(UTC),
+            )
+        )
+        await session.commit()
+
+    holding_id = await _buy(client, brokerage, "NVDA", "2", "100.00")
+    _, _, company = await _holding_company(holding_id)
+    assert company.country_code == "US"
+
+    etf_id = await _create_instrument(client, "USFUND", instrument_type="etf", name="US Equity ETF")
+    snap = await tools["write_investment_constituent_snapshot"](
+        workspace_id=ws,
+        instrument_public_id=etf_id,
+        as_of_date="2026-12-01",
+        source="factsheet",
+        fetched_at="2026-12-01T00:00:00Z",
+        constituents=[
+            {
+                "company_name": "NVIDIA Corp",
+                "company_isin": "US67066G1040",
+                "weight": "1.0",
+            }
+        ],
+        confirmed=True,
+    )
+    assert snap["status"] == "success", snap
+    assert snap["items"][0]["country_code"] == "US"
+
+
+@pytest.mark.asyncio
+async def test_set_company_details_rejects_invalid_country_code(client, tools):
+    await _register(client, "company-details-bad-country")
+    ws = (await _workspace_ids())[0]
+    async with postgres.async_session_maker() as session:
+        company = Company(workspace_id=ws, name="Co", ticker="CO")
+        session.add(company)
+        await session.flush()
+        public_id = str(company.public_id)
+        await session.commit()
+
+    res = await tools["set_company_details"](
+        workspace_id=ws, company_public_id=public_id, country_code="USA", confirmed=True
+    )
+    assert res["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_write_constituent_snapshot_propagates_country_code(client, tools):
+    await _register(client, "constituent-country")
+    ws = (await _workspace_ids())[0]
+    async with postgres.async_session_maker() as session:
+        etf = Instrument(
+            workspace_id=ws,
+            symbol="GLBETF",
+            name="Global ETF",
+            instrument_type="etf",
+        )
+        session.add(etf)
+        await session.flush()
+        etf_id = str(etf.public_id)
+        await session.commit()
+
+    res = await tools["write_investment_constituent_snapshot"](
+        workspace_id=ws,
+        instrument_public_id=etf_id,
+        as_of_date="2026-12-01",
+        source="factsheet",
+        fetched_at="2026-12-01T00:00:00Z",
+        constituents=[
+            {
+                "company_name": "Taiwan Semi",
+                "company_ticker": "TSM",
+                "sector": "Information Technology",
+                "country_code": "tw",
+                "weight": "1.0",
+            }
+        ],
+        confirmed=True,
+    )
+    assert res["status"] == "success", res
+    assert res["items"][0]["country_code"] == "TW"
+
+    # Without overwrite_existing, existing country_code is kept.
+    res2 = await tools["write_investment_constituent_snapshot"](
+        workspace_id=ws,
+        instrument_public_id=etf_id,
+        as_of_date="2026-12-02",
+        source="factsheet",
+        fetched_at="2026-12-02T00:00:00Z",
+        constituents=[
+            {
+                "company_name": "Taiwan Semi",
+                "company_ticker": "TSM",
+                "country_code": "US",
+                "weight": "1.0",
+            }
+        ],
+        overwrite_existing=False,
+        confirmed=True,
+    )
+    assert res2["status"] == "success", res2
+    assert res2["items"][0]["country_code"] == "TW"
+
+    # With overwrite_existing=True, country_code updates.
+    res3 = await tools["write_investment_constituent_snapshot"](
+        workspace_id=ws,
+        instrument_public_id=etf_id,
+        as_of_date="2026-12-03",
+        source="factsheet",
+        fetched_at="2026-12-03T00:00:00Z",
+        constituents=[
+            {
+                "company_name": "Taiwan Semi",
+                "company_ticker": "TSM",
+                "country_code": "US",
+                "weight": "1.0",
+            }
+        ],
+        overwrite_existing=True,
+        confirmed=True,
+    )
+    assert res3["status"] == "success", res3
+    assert res3["items"][0]["country_code"] == "US"
