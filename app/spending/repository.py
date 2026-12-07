@@ -77,7 +77,10 @@ class CategoryGroupRepository(BaseRepository[CategoryGroup]):
             await self.session.execute(select(func.count()).select_from(base.subquery()))
         ).scalar_one()
         result = await self.session.execute(
-            base.order_by(CategoryGroup.created_at.desc()).limit(limit).offset(offset)
+            base
+            .order_by(CategoryGroup.created_at.desc(), CategoryGroup.id.desc())
+            .limit(limit)
+            .offset(offset)
         )
         return result.scalars().all(), total
 
@@ -131,7 +134,10 @@ class CategoryRepository(BaseRepository[SpendingCategory]):
             await self.session.execute(select(func.count()).select_from(base.subquery()))
         ).scalar_one()
         result = await self.session.execute(
-            base.order_by(SpendingCategory.created_at.desc()).limit(limit).offset(offset)
+            base
+            .order_by(SpendingCategory.created_at.desc(), SpendingCategory.id.desc())
+            .limit(limit)
+            .offset(offset)
         )
         return result.scalars().all(), total
 
