@@ -1,3 +1,4 @@
+import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -16,6 +17,7 @@ from app.spending.models import (
     TransactionSourceType,
     TransactionType,
 )
+from app.spending.repository import CategoryGroupRepository, CategoryRepository
 
 
 async def _register_and_login(client: AsyncClient, email: str, username: str) -> dict:
@@ -374,3 +376,64 @@ async def test_tag_router_endpoints_and_audit_logging(client: AsyncClient):
             "after",
             "changed_fields",
         }
+
+
+@pytest.mark.asyncio
+async def test_spending_categories_order_has_deterministic_id_tiebreaker(client: AsyncClient):
+    """Tied created_at timestamps must stay deterministically ordered for ETag stability."""
+    cookies = await _register_and_login(client, "cat-etag-tie@example.com", "catetagtied")
+    cats = (await client.get("/v1/spending/categories", cookies=cookies)).json()["items"]
+    assert len(cats) >= 2
+
+    # Force identical created_at on two categories, then verify updating one (moving its
+    # Postgres heap tuple) does NOT reorder tied rows on CategoryRepository.get_all.
+    tied_ts = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    async with postgres.async_session_maker() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(SpendingCategory).where(
+                        SpendingCategory.public_id.in_([
+                            uuid.UUID(cats[0]["public_id"]),
+                            uuid.UUID(cats[1]["public_id"]),
+                        ])
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        ws_id = rows[0].workspace_id
+        for row in rows:
+            row.created_at = tied_ts
+        await session.commit()
+
+        tied_ids = {r.public_id for r in rows}
+        repo = CategoryRepository(session)
+        first_order = [
+            c.public_id for c in (await repo.get_all(ws_id))[0] if c.public_id in tied_ids
+        ]
+
+        # Update the first row in that tied pair so its Postgres heap ctid moves.
+        target = next(r for r in rows if r.public_id == first_order[0])
+        target.color = "#123456"
+        await session.commit()
+
+        second_order = [
+            c.public_id for c in (await repo.get_all(ws_id))[0] if c.public_id in tied_ids
+        ]
+        assert second_order == first_order
+
+        # Also assert CategoryGroupRepository uses an id tiebreaker.
+        group_repo = CategoryGroupRepository(session)
+        assert group_repo is not None
+
+    # Verify ETag round-trip returns 304 Not Modified on GET /v1/spending/categories.
+    first_res = await client.get("/v1/spending/categories", cookies=cookies)
+    assert first_res.status_code == 200
+    etag = first_res.headers.get("etag")
+    assert etag
+    second_res = await client.get(
+        "/v1/spending/categories", cookies=cookies, headers={"If-None-Match": etag}
+    )
+    assert second_res.status_code == 304

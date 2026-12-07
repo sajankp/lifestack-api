@@ -28,10 +28,16 @@ from app.investing.repository import (
 )
 from app.investing.schemas import (
     CompanySectorRow,
+    CompanyThemeRow,
     HoldingComplianceUpsert,
     InstrumentConstituentUpsert,
 )
-from app.investing.theme_schemas import GroupBy, HoldingThemeTagsInput, ThemeTagInput
+from app.investing.theme_schemas import (
+    GroupBy,
+    HoldingThemeTagsInput,
+    SectorThemeMapUpdate,
+    ThemeTagInput,
+)
 from app.mcp import security
 from app.mcp.support import services
 
@@ -217,6 +223,99 @@ def register(mcp: FastMCP) -> None:
                 "summary": f"Deleted the {source} constituent snapshot.",
             }
 
+    async def _run_company_bulk_tool(
+        *,
+        tool_name: str,
+        entity_type: str,
+        workspace_id: int,
+        rows: list[dict[str, Any]],
+        confirmed: bool,
+        row_model: type[CompanySectorRow] | type[CompanyThemeRow],
+        action_label: str,
+        apply_method: str,
+        preview_fields_builder: Any,
+        failure_verb: str,
+    ) -> dict[str, Any]:
+        if not 1 <= len(rows) <= 200:
+            return {
+                "status": "error",
+                "message": "rows must contain between 1 and 200 entries.",
+            }
+        parsed = []
+        for idx, raw in enumerate(rows):
+            try:
+                parsed.append(row_model.model_validate(raw))
+            except PydanticValidationError as exc:
+                detail = "; ".join(
+                    str(err["msg"]).removeprefix("Value error, ") for err in exc.errors()
+                )
+                return {"status": "error", "message": f"row {idx}: {detail}"}
+
+        async with postgres.async_session_maker() as session:
+            await security.authorize_workspace(
+                session,
+                workspace_id,
+                required_scope="mcp:research",
+                tool=tool_name,
+            )
+            service = services.company_sector_service(session)
+            if not confirmed:
+                preview_rows = [
+                    {"row_index": idx, **preview_fields_builder(row)}
+                    for idx, row in enumerate(parsed)
+                ]
+                preview_errors: list[dict[str, Any]] = []
+                preview_fn = getattr(service, "preview_targets", None)
+                if callable(preview_fn):
+                    resolved, preview_errors = await preview_fn(workspace_id, parsed)
+                    by_idx = {item["row_index"]: item for item in resolved}
+                    for item in preview_rows:
+                        match = by_idx.get(item["row_index"])
+                        if match is not None:
+                            item.update(match)
+                    if preview_errors and not resolved:
+                        return {
+                            "status": "error",
+                            "message": preview_errors[0]["message"],
+                            "errors": preview_errors,
+                        }
+                out_preview: dict[str, Any] = {
+                    "status": "needs_confirmation",
+                    "needs_confirmation": True,
+                    "message": (
+                        f"This will {action_label} on {len(parsed)} company(ies) in "
+                        f"workspace {workspace_id}. Confirm to continue."
+                    ),
+                    "row_count": len(parsed),
+                    "rows": preview_rows,
+                }
+                if preview_errors:
+                    out_preview["errors"] = preview_errors
+                return out_preview
+            try:
+                outcome = await getattr(service, apply_method)(workspace_id, parsed)
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                logger.exception("%s failed; no changes were saved", tool_name)
+                return {
+                    "status": "error",
+                    "message": f"{tool_name} failed unexpectedly; no changes were saved.",
+                }
+        updated, errors = outcome["updated"], outcome["errors"]
+        return {
+            "status": "success",
+            "entity_type": entity_type,
+            "workspace_id": workspace_id,
+            "updated": updated,
+            "errors": errors,
+            "summary": (
+                f"{failure_verb} on {len(updated)} company(ies)"
+                + (f"; {len(errors)} row(s) failed" if errors else "")
+                + "."
+            ),
+        }
+
     @mcp.tool
     async def set_company_sector(
         workspace_id: int,
@@ -228,6 +327,9 @@ def register(mcp: FastMCP) -> None:
         ``rows`` holds 1-200 entries. Each row identifies its company by
         exactly one of:
 
+        - ``company_id`` (or ``company_public_id``) - UUID returned by
+          ``get_lookthrough_exposure(group_by="company")``. Works for any
+          constituent-only or NULL-ticker company with no ISIN.
         - ``holding_public_id`` - a holding in this workspace; the company
           behind that holding's instrument is updated.
         - ``isin`` - a company matched by ISIN, workspace-scoped or global.
@@ -247,77 +349,137 @@ def register(mcp: FastMCP) -> None:
         A global company is never edited in place: it is forked into a
         workspace-scoped copy and this workspace's instruments and holdings
         are re-pointed to it (idempotent on re-run). Without ``confirmed`` the
-        call returns ``needs_confirmation`` and writes nothing. With it, each
-        row is applied atomically; a row that cannot be applied is reported in
-        ``errors`` while the other rows still apply, and an unexpected failure
-        rolls back the whole call. Returns per-row ``before``/``after`` values.
-        Requires the mcp:research scope.
+        call validates target resolution read-only and returns
+        ``needs_confirmation`` without writing. With it, each row is applied
+        atomically; a row that cannot be applied is reported in ``errors`` while
+        the other rows still apply. Returns per-row ``before``/``after``
+        values. Requires the mcp:research scope.
         """
-        if not 1 <= len(rows) <= 200:
-            return {
-                "status": "error",
-                "message": "rows must contain between 1 and 200 entries.",
-            }
-        parsed: list[CompanySectorRow] = []
-        for idx, raw in enumerate(rows):
-            try:
-                parsed.append(CompanySectorRow.model_validate(raw))
-            except PydanticValidationError as exc:
-                detail = "; ".join(
-                    str(err["msg"]).removeprefix("Value error, ") for err in exc.errors()
-                )
-                return {"status": "error", "message": f"row {idx}: {detail}"}
+        return await _run_company_bulk_tool(
+            tool_name="set_company_sector",
+            entity_type="company_sector",
+            workspace_id=workspace_id,
+            rows=rows,
+            confirmed=confirmed,
+            row_model=CompanySectorRow,
+            action_label="set the sector",
+            apply_method="set_sectors",
+            preview_fields_builder=lambda row: {
+                "requested_sector": row.sector,
+                "requested_industry": row.industry,
+                "requested_country_code": row.country_code,
+            },
+            failure_verb="Set sector",
+        )
+
+    @mcp.tool
+    async def set_company_theme(
+        workspace_id: int,
+        rows: list[dict[str, Any]],
+        confirmed: bool = False,
+    ) -> dict[str, Any]:
+        """Set or clear the investment ``theme`` on companies in bulk (spec-117).
+
+        ``rows`` holds 1-200 entries. Each row identifies its company by
+        exactly one of ``company_id`` (or ``company_public_id``),
+        ``holding_public_id``, ``isin``, or ``ticker`` + ``exchange``, and
+        provides ``theme`` (e.g. ``semis_ai``, ``it_hardware``; pass ``None`` or
+        ``""`` to clear).
+
+        Global companies are forked into a workspace copy before writing so
+        shared reference rows are never mutated in place. Without ``confirmed``
+        the call resolves targets read-only and returns ``needs_confirmation``
+        without writing. Requires the mcp:research scope.
+        """
+        return await _run_company_bulk_tool(
+            tool_name="set_company_theme",
+            entity_type="company_theme",
+            workspace_id=workspace_id,
+            rows=rows,
+            confirmed=confirmed,
+            row_model=CompanyThemeRow,
+            action_label="set the theme",
+            apply_method="set_themes",
+            preview_fields_builder=lambda row: {"requested_theme": row.theme},
+            failure_verb="Set theme",
+        )
+
+    @mcp.tool
+    async def get_sector_theme_map(workspace_id: int) -> dict[str, Any]:
+        """Return the workspace's sector -> theme fallback rules (spec-117).
+
+        Used during look-through theme evaluation whenever a constituent or
+        untagged company has no explicit ``company.theme``. Requires ``mcp:read``.
+        """
+        async with postgres.async_session_maker() as session:
+            await security.authorize_workspace(
+                session, workspace_id, required_scope="mcp:read", tool="get_sector_theme_map"
+            )
+            res = await services.sector_theme_map_service(session).get_map(workspace_id)
+        return {
+            "status": "success",
+            "workspace_id": workspace_id,
+            "mapping": res.mapping,
+            "count": res.count,
+        }
+
+    @mcp.tool
+    async def set_sector_theme_map(
+        workspace_id: int,
+        mapping: dict[str, str],
+        confirmed: bool = False,
+    ) -> dict[str, Any]:
+        """Replace the workspace's sector -> theme fallback mapping (spec-117).
+
+        Normalises sector keys (e.g. ``information technology`` ->
+        ``Information Technology``) and trims theme names. Pass ``{}`` to clear
+        all rules. Requires confirmation and the ``mcp:research`` scope.
+        """
+        try:
+            validated = SectorThemeMapUpdate(mapping=mapping)
+        except PydanticValidationError as exc:
+            detail = "; ".join(
+                str(err["msg"]).removeprefix("Value error, ") for err in exc.errors()
+            )
+            return {"status": "error", "message": detail}
 
         async with postgres.async_session_maker() as session:
             await security.authorize_workspace(
                 session,
                 workspace_id,
                 required_scope="mcp:research",
-                tool="set_company_sector",
+                tool="set_sector_theme_map",
             )
+            service = services.sector_theme_map_service(session)
             if not confirmed:
+                current = await service.get_map(workspace_id)
                 return {
                     "status": "needs_confirmation",
                     "needs_confirmation": True,
                     "message": (
-                        f"This will set the sector on {len(parsed)} company(ies) in "
-                        f"workspace {workspace_id}. Confirm to continue."
+                        f"This will replace the sector->theme map ({len(validated.mapping)} rule(s)) "
+                        f"in workspace {workspace_id}. Confirm to continue."
                     ),
-                    "row_count": len(parsed),
-                    "rows": [
-                        {
-                            "row_index": idx,
-                            "requested_sector": row.sector,
-                            "requested_industry": row.industry,
-                            "requested_country_code": row.country_code,
-                        }
-                        for idx, row in enumerate(parsed)
-                    ],
+                    "before": current.mapping,
+                    "after": validated.mapping,
+                    "count": len(validated.mapping),
                 }
             try:
-                outcome = await services.company_sector_service(session).set_sectors(
-                    workspace_id, parsed
-                )
+                outcome = await service.set_map(workspace_id, validated.mapping)
                 await session.commit()
             except Exception:
                 await session.rollback()
-                logger.exception("set_company_sector failed; no changes were saved")
+                logger.exception("set_sector_theme_map failed; no changes were saved")
                 return {
                     "status": "error",
-                    "message": "set_company_sector failed unexpectedly; no changes were saved.",
+                    "message": "set_sector_theme_map failed unexpectedly; no changes were saved.",
                 }
-        updated, errors = outcome["updated"], outcome["errors"]
         return {
             "status": "success",
-            "entity_type": "company_sector",
+            "entity_type": "sector_theme_map",
             "workspace_id": workspace_id,
-            "updated": updated,
-            "errors": errors,
-            "summary": (
-                f"Set sector on {len(updated)} company(ies)"
-                + (f"; {len(errors)} row(s) failed" if errors else "")
-                + "."
-            ),
+            **outcome,
+            "summary": f"Saved {outcome['count']} sector->theme rule(s) in workspace {workspace_id}.",
         }
 
     @mcp.tool
@@ -860,11 +1022,17 @@ def register(mcp: FastMCP) -> None:
         workspace_id: int,
         as_of_date: str | None = None,
         group_by: GroupBy | None = None,
+        include_company_themes: bool = False,
     ) -> dict[str, Any]:
         """Get look-through exposure by theme/company/sector/country.
 
         Omit ``group_by`` for every grouping, or pass one of company, sector,
-        country, theme to limit the response to it.
+        country, theme to limit the response to it. Includes ``by_company[].theme``
+        and additive ``by_theme_lookthrough`` + ``lookthrough_theme_summary``
+        (with direct vs look-through split and denominator). Set
+        ``include_company_themes=True`` to also expose the look-through theme
+        split on ``by_theme`` (default ``False`` keeps ``by_theme`` direct-only
+        for existing consumers).
 
         Uses exactly one latest constituent snapshot per fund (newest by as_of_date, fetched_at).
         OTHER-* placeholder rows and unmapped companies go to "not itemised" (never rescaled).
@@ -880,7 +1048,10 @@ def register(mcp: FastMCP) -> None:
             )
             try:
                 result = await services.theme_exposure_service(session).lookthrough_exposure(
-                    workspace_id, as_of, group_by=group_by
+                    workspace_id,
+                    as_of,
+                    group_by=group_by,
+                    include_company_themes=include_company_themes,
                 )
             except PydanticValidationError as exc:
                 return {"status": "error", "message": str(exc)}

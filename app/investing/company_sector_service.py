@@ -26,7 +26,13 @@ from app.investing.repository import (
     HoldingRepository,
     InstrumentRepository,
 )
-from app.investing.schemas import CompanySectorRow, normalize_country_code_iso2
+from app.investing.schemas import (
+    CompanySectorRow,
+    CompanyThemeRow,
+    _CompanyIdentifierRow,
+    normalize_country_code_iso2,
+)
+from app.investing.theme_schemas import normalize_theme
 
 
 class SectorRowError(Exception):
@@ -56,18 +62,84 @@ class CompanySectorService:
         self, workspace_id: int, rows: Sequence[CompanySectorRow]
     ) -> dict[str, list[dict[str, Any]]]:
         """Apply ``rows``; return ``{"updated": [...], "errors": [...]}``."""
+
+        def apply_sector(
+            company: Company, row: CompanySectorRow
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
+            before = _company_values(company)
+            company.sector = row.sector
+            if row.industry is not None:
+                company.industry = row.industry
+            if row.country_code is not None:
+                company.country_code = row.country_code
+            return before, _company_values(company)
+
+        return await self._apply_bulk_rows(workspace_id, rows, apply_sector)
+
+    async def set_themes(
+        self, workspace_id: int, rows: Sequence[CompanyThemeRow]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Set or clear ``company.theme`` in bulk inside per-row SAVEPOINTs."""
+
+        def apply_theme(
+            company: Company, row: CompanyThemeRow
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
+            before = {"theme": company.theme}
+            theme = row.theme
+            if theme is not None:
+                theme = normalize_theme(theme)
+            company.theme = theme
+            return before, {"theme": company.theme}
+
+        return await self._apply_bulk_rows(workspace_id, rows, apply_theme)
+
+    async def preview_targets(
+        self, workspace_id: int, rows: Sequence[_CompanyIdentifierRow]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Resolve targets read-only so dry-run surfaces bad keys before confirm."""
+        resolved: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        for index, row in enumerate(rows):
+            try:
+                company, identified_via = await self._resolve_company(workspace_id, row)
+                if company.workspace_id not in (None, workspace_id):
+                    raise SectorRowError("company is not visible in this workspace")
+                resolved.append({
+                    "row_index": index,
+                    "identified_via": identified_via,
+                    "company_public_id": str(company.public_id),
+                    "company_name": company.name,
+                    "company_ticker": company.ticker,
+                    "current_sector": company.sector,
+                    "current_theme": company.theme,
+                    "would_fork_from_global": company.workspace_id is None,
+                })
+            except SectorRowError as exc:
+                errors.append({"row_index": index, "message": str(exc)})
+        return resolved, errors
+
+    async def _apply_bulk_rows[RowT: _CompanyIdentifierRow](
+        self,
+        workspace_id: int,
+        rows: Sequence[RowT],
+        mutator: Any,
+    ) -> dict[str, list[dict[str, Any]]]:
         updated: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
         for index, row in enumerate(rows):
             try:
                 async with self.company_repo.session.begin_nested():
-                    updated.append(await self._apply_row(workspace_id, index, row))
+                    updated.append(await self._apply_single_row(workspace_id, index, row, mutator))
             except SectorRowError as exc:
                 errors.append({"row_index": index, "message": str(exc)})
         return {"updated": updated, "errors": errors}
 
-    async def _apply_row(
-        self, workspace_id: int, index: int, row: CompanySectorRow
+    async def _apply_single_row[RowT: _CompanyIdentifierRow](
+        self,
+        workspace_id: int,
+        index: int,
+        row: RowT,
+        mutator: Any,
     ) -> dict[str, Any]:
         company, identified_via = await self._resolve_company(workspace_id, row)
         forked = company.workspace_id is None
@@ -78,13 +150,7 @@ class CompanySectorService:
         except ValueError as exc:
             raise SectorRowError(str(exc)) from exc
 
-        before = _company_values(company)
-        company.sector = row.sector
-        if row.industry is not None:
-            company.industry = row.industry
-        if row.country_code is not None:
-            company.country_code = row.country_code
-        after = _company_values(company)
+        before, after = mutator(company, row)
         changed = before != after
         if changed:
             company.updated_at = datetime.now(UTC)
@@ -103,8 +169,13 @@ class CompanySectorService:
         }
 
     async def _resolve_company(
-        self, workspace_id: int, row: CompanySectorRow
+        self, workspace_id: int, row: _CompanyIdentifierRow
     ) -> tuple[Company, str]:
+        if row.company_id is not None:
+            company = await self.company_repo.get_by_public_id(workspace_id, row.company_id)
+            if company is None:
+                raise SectorRowError(f"no company '{row.company_id}' visible in this workspace")
+            return company, "company_id"
         if row.holding_public_id is not None:
             return await self._company_for_holding(workspace_id, row.holding_public_id), "holding"
         if row.isin is not None:

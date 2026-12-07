@@ -1,8 +1,10 @@
 import pytest
 from fastapi import Request, Response
+from httpx import ASGITransport, AsyncClient
 
 from app.core.etag import ETagMiddleware, generate_etag
 from app.core.middleware import MultipartBodySizeLimitMiddleware, _format_size_limit
+from app.main import create_app
 
 
 def test_format_size_limit_uses_human_readable_units():
@@ -127,3 +129,38 @@ async def test_etag_middleware_preserves_cors_headers_on_304():
     assert res.headers["ETag"] == etag
     assert res.headers["access-control-allow-origin"] == "https://lifestack.sajankp.com"
     assert res.headers["access-control-allow-credentials"] == "true"
+
+
+@pytest.mark.asyncio
+async def test_app_etag_runs_inside_gzip_so_304_survives_clock_tick(monkeypatch):
+    """ETagMiddleware must hash uncompressed JSON inside GZipMiddleware.
+
+    When ETagMiddleware wraps GZipMiddleware, Starlette's GzipFile embeds the
+    current Unix second (mtime) in gzip headers, making ETag non-deterministic
+    whenever the clock crosses a 1-second boundary between two GETs.
+    """
+    probe_app = create_app()
+    payload = {"items": [{"id": i, "name": f"Category {i}"} for i in range(25)]}
+
+    @probe_app.get("/v1/spending/_etag-probe")
+    async def _etag_probe():
+        return payload
+
+    clock = iter([1_700_000_000.0, 1_700_000_000.0, 1_700_000_002.0, 1_700_000_002.0])
+    monkeypatch.setattr("time.time", lambda: next(clock, 1_700_000_002.0))
+
+    async with AsyncClient(
+        transport=ASGITransport(app=probe_app), base_url="http://test"
+    ) as test_client:
+        first = await test_client.get(
+            "/v1/spending/_etag-probe", headers={"Accept-Encoding": "gzip"}
+        )
+        assert first.status_code == 200
+        etag = first.headers.get("etag")
+        assert etag
+
+        second = await test_client.get(
+            "/v1/spending/_etag-probe",
+            headers={"Accept-Encoding": "gzip", "If-None-Match": etag},
+        )
+        assert second.status_code == 304

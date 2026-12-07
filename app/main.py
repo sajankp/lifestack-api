@@ -369,10 +369,8 @@ def create_app() -> FastAPI:
         https_only=settings.ENV == "production",
     )
 
-    # Response compression
-    _app.add_middleware(GZipMiddleware, minimum_size=500)
-
-    # ETag support for conditional requests on GET list endpoints
+    # ETag support for conditional requests on GET list endpoints (must run
+    # inside GZipMiddleware so it hashes deterministic JSON, not gzip mtime).
     _app.add_middleware(
         ETagMiddleware,
         paths=[
@@ -386,6 +384,9 @@ def create_app() -> FastAPI:
         ],
         min_content_length=100,
     )
+
+    # Response compression (outermost over ETagMiddleware)
+    _app.add_middleware(GZipMiddleware, minimum_size=500)
 
     # Core middlewares
     _app.state.limiter = limiter

@@ -84,8 +84,13 @@ from app.investing.tax_whatif_service import TaxWhatIfService
 from app.investing.theme_repository import (
     HoldingThemeTagRepository,
     LatestConstituentSnapshotRepository,
+    SectorThemeMapRepository,
 )
-from app.investing.theme_service import HoldingThemeTagService, ThemeExposureService
+from app.investing.theme_service import (
+    HoldingThemeTagService,
+    SectorThemeMapService,
+    ThemeExposureService,
+)
 from app.notifications.repository import NotificationRepository, PushSubscriptionRepository
 from app.notifications.service import NotificationService, PushSubscriptionService
 from app.platform.repository import MembershipRepository, WorkspaceRepository
@@ -1067,6 +1072,12 @@ async def get_investing_theme_tag_service(
     return HoldingThemeTagService(HoldingThemeTagRepository(session))
 
 
+async def get_investing_sector_theme_map_service(
+    session: AsyncSession = Depends(get_db_session),
+) -> SectorThemeMapService:
+    return SectorThemeMapService(SectorThemeMapRepository(session))
+
+
 async def get_investing_theme_exposure_service(
     session: AsyncSession = Depends(get_db_session),
     holding_repo: HoldingRepository = Depends(get_investing_holding_repo),
@@ -1085,4 +1096,5 @@ async def get_investing_theme_exposure_service(
         finance_setting_repo,
         fx_rate_repo,
         HoldingThemeTagRepository(session),
+        sector_theme_map_repo=SectorThemeMapRepository(session),
     )
