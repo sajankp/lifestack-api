@@ -58,8 +58,9 @@ async def test_column_is_nullable_and_range_checked_then_round_trips(race_engine
     await asyncio.to_thread(command.downgrade, config, PREVIOUS)
     assert "lock_in_months" not in await columns()
 
-    await asyncio.to_thread(command.upgrade, config, "head")
+    await asyncio.to_thread(command.upgrade, config, REVISION)
     assert "lock_in_months" in await columns()
     async with race_engine.connect() as conn:
         version = (await conn.execute(text("select version_num from alembic_version"))).scalar()
     assert version == REVISION
+    await asyncio.to_thread(command.upgrade, config, "head")

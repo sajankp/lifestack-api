@@ -45,9 +45,11 @@ from app.investing.repository import (
     HoldingRepository,
     InstrumentRepository,
 )
+from app.investing.sectors import normalise_sector
 from app.investing.theme_repository import (
     HoldingThemeTagRepository,
     LatestConstituentSnapshotRepository,
+    SectorThemeMapRepository,
 )
 from app.investing.theme_schemas import (
     AllocationHoldingRow,
@@ -61,7 +63,10 @@ from app.investing.theme_schemas import (
     LookthroughBucketRow,
     LookthroughCompanyRow,
     LookthroughExposureResponse,
+    LookthroughThemeDetailRow,
     LookthroughThemeRow,
+    LookthroughThemeSummary,
+    SectorThemeMapResponse,
     ThemeTargetRow,
 )
 
@@ -277,6 +282,28 @@ class HoldingThemeTagService:
         )
 
 
+class SectorThemeMapService:
+    """Manage workspace-scoped sector -> theme fallback rules (spec-117)."""
+
+    def __init__(self, repo: SectorThemeMapRepository) -> None:
+        self.repo = repo
+
+    async def get_map(self, workspace_id: int) -> SectorThemeMapResponse:
+        mapping = await self.repo.get_map(workspace_id)
+        return SectorThemeMapResponse(mapping=mapping, count=len(mapping))
+
+    async def set_map(self, workspace_id: int, mapping: dict[str, str]) -> dict[str, object]:
+        before = await self.repo.get_map(workspace_id)
+        await self.repo.replace_map(workspace_id, mapping)
+        after = await self.repo.get_map(workspace_id)
+        return {
+            "before": before,
+            "after": after,
+            "changed": before != after,
+            "count": len(after),
+        }
+
+
 # ---------------------------------------------------------------------------
 # Portfolio valuation shared by both analytics
 # ---------------------------------------------------------------------------
@@ -319,6 +346,7 @@ class ThemeExposureService:
         fx_rate_repo: FxRateRepository | None = None,
         tag_repo: HoldingThemeTagRepository | None = None,
         staleness_window_days: int = 90,
+        sector_theme_map_repo: SectorThemeMapRepository | None = None,
     ) -> None:
         self.holding_repo = holding_repo
         self.instrument_repo = instrument_repo
@@ -329,6 +357,7 @@ class ThemeExposureService:
         self.fx_rate_repo = fx_rate_repo
         self.tag_repo = tag_repo
         self.staleness_window_days = staleness_window_days
+        self.sector_theme_map_repo = sector_theme_map_repo
 
     # -- valuation ---------------------------------------------------------
 
@@ -426,7 +455,12 @@ class ThemeExposureService:
     # -- look-through exposure --------------------------------------------
 
     async def lookthrough_exposure(
-        self, workspace_id: int, as_of: date, group_by: GroupBy | None = None
+        self,
+        workspace_id: int,
+        as_of: date,
+        group_by: GroupBy | None = None,
+        *,
+        include_company_themes: bool = False,
     ) -> LookthroughExposureResponse:
         """Aggregate exposure by company, sector, country and theme.
 
@@ -541,6 +575,8 @@ class ThemeExposureService:
         want = group_by
         by_company = by_sector = by_country = by_theme = None
         unthemed: Decimal | None = None
+        by_theme_lookthrough: list[LookthroughThemeDetailRow] | None = None
+        lookthrough_theme_summary: LookthroughThemeSummary | None = None
 
         if want in (None, "company"):
             rows_out = []
@@ -554,6 +590,7 @@ class ThemeExposureService:
                         company_ticker=company.ticker,
                         sector=company.sector,
                         country_code=company.country_code,
+                        theme=getattr(company, "theme", None),
                         direct_value=direct.get(cid, ZERO),
                         lookthrough_value=look.get(cid, ZERO),
                         total_value=combined,
@@ -588,24 +625,41 @@ class ThemeExposureService:
         if want in (None, "country"):
             by_country = bucketed(country_label)
         if want in (None, "theme"):
-            value_by_holding = {p.holding.id: p.value for p in portfolio.positions}
-            theme_rows: list[LookthroughThemeRow] = []
-            themed: set[int] = set()
-            for key, members in self._theme_members(portfolio).items():
-                holding_ids = {h.id for _, h in members if h.id in value_by_holding}
-                themed |= {i for i in holding_ids if i is not None}
-                amount = sum((value_by_holding[i] for i in holding_ids), ZERO)
-                theme_rows.append(
+            by_theme_lookthrough, lookthrough_theme_summary = await self._lookthrough_themes(
+                workspace_id, portfolio, snapshots, companies, as_of, total_raw
+            )
+            if include_company_themes:
+                by_theme = [
                     LookthroughThemeRow(
-                        theme=portfolio.themes[key],
-                        holdings_count=len({h.id for _, h in members}),
-                        value=_q(amount),
-                        pct=_pct(amount, total_raw),
+                        theme=row.theme,
+                        holdings_count=0,
+                        value=row.value,
+                        pct=row.pct,
                     )
+                    for row in by_theme_lookthrough
+                ]
+                unthemed = lookthrough_theme_summary.not_itemised_value
+            else:
+                value_by_holding = {p.holding.id: p.value for p in portfolio.positions}
+                theme_rows: list[LookthroughThemeRow] = []
+                themed: set[int] = set()
+                for key, members in self._theme_members(portfolio).items():
+                    holding_ids = {h.id for _, h in members if h.id in value_by_holding}
+                    themed |= {i for i in holding_ids if i is not None}
+                    amount = sum((value_by_holding[i] for i in holding_ids), ZERO)
+                    theme_rows.append(
+                        LookthroughThemeRow(
+                            theme=portfolio.themes[key],
+                            holdings_count=len({h.id for _, h in members}),
+                            value=_q(amount),
+                            pct=_pct(amount, total_raw),
+                        )
+                    )
+                theme_rows.sort(key=lambda r: (-r.value, r.theme))
+                by_theme = theme_rows
+                unthemed = _q(
+                    sum((v for i, v in value_by_holding.items() if i not in themed), ZERO)
                 )
-            theme_rows.sort(key=lambda r: (-r.value, r.theme))
-            by_theme = theme_rows
-            unthemed = _q(sum((v for i, v in value_by_holding.items() if i not in themed), ZERO))
 
         return LookthroughExposureResponse(
             as_of_date=as_of,
@@ -621,11 +675,127 @@ class ThemeExposureService:
             by_country=by_country,
             by_theme=by_theme,
             unthemed_value=unthemed,
+            by_theme_lookthrough=by_theme_lookthrough,
+            lookthrough_theme_summary=lookthrough_theme_summary,
             fund_coverage=coverage,
             warnings=warnings,
             fx_as_of=portfolio.fx_as_of,
             fx_rates_used=portfolio.fx_rates_used,
         )
+
+    async def _lookthrough_themes(
+        self,
+        workspace_id: int,
+        portfolio: _Portfolio,
+        snapshots: dict[int, list],
+        companies: dict[int, Company],
+        as_of: date,
+        total_raw: Decimal,
+    ) -> tuple[list[LookthroughThemeDetailRow], LookthroughThemeSummary]:
+        sector_map = (
+            await self.sector_theme_map_repo.get_map(workspace_id)
+            if self.sector_theme_map_repo is not None
+            else {}
+        )
+        tags_by_holding_id: dict[int, list[str]] = defaultdict(list)
+        for tag, holding in portfolio.tags:
+            if holding.id is not None:
+                tags_by_holding_id[holding.id].append(tag.theme)
+
+        def is_placeholder_company(company: Company) -> bool:
+            return bool(company.ticker and _PLACEHOLDER_RE.match(company.ticker)) or bool(
+                _PLACEHOLDER_RE.match(company.name or "")
+            )
+
+        def resolve_company_theme(company: Company | None) -> str | None:
+            if company is None or is_placeholder_company(company):
+                return None
+            explicit = getattr(company, "theme", None)
+            if explicit:
+                return explicit
+            sector = normalise_sector(getattr(company, "sector", None))
+            if sector and sector in sector_map:
+                return sector_map[sector]
+            return None
+
+        direct_by_theme: dict[str, Decimal] = defaultdict(lambda: ZERO)
+        look_by_theme: dict[str, Decimal] = defaultdict(lambda: ZERO)
+        theme_display: dict[str, str] = {}
+        direct_themed_raw = ZERO
+        lookthrough_themed_raw = ZERO
+        not_itemised_raw = ZERO
+
+        def add_theme(bucket: dict[str, Decimal], name: str, amount: Decimal) -> None:
+            key = name.casefold()
+            theme_display.setdefault(key, name)
+            bucket[key] += amount
+
+        for pos in portfolio.positions:
+            inst, value, h = pos.instrument, pos.value, pos.holding
+            if _PLACEHOLDER_RE.match(h.symbol) or inst is None:
+                not_itemised_raw += value
+                continue
+
+            if inst.instrument_type == InstrumentType.stock.value:
+                holding_tags = tags_by_holding_id.get(h.id or 0, [])
+                if holding_tags:
+                    for tag_name in holding_tags:
+                        add_theme(direct_by_theme, tag_name, value)
+                    direct_themed_raw += value
+                    continue
+                company = companies.get(inst.company_id) if inst.company_id else None
+                fallback = resolve_company_theme(company)
+                if fallback is not None:
+                    add_theme(direct_by_theme, fallback, value)
+                    direct_themed_raw += value
+                else:
+                    not_itemised_raw += value
+                continue
+
+            rows = snapshots.get(inst.id or 0, [])
+            if not rows:
+                not_itemised_raw += value
+                continue
+            weight_sum = sum((r.weight for r in rows), ZERO)
+            scale = Decimal(1) / weight_sum if weight_sum > 1 else Decimal(1)
+            allocated = ZERO
+            for row in rows:
+                portion = value * row.weight * scale
+                allocated += portion
+                company = companies.get(row.constituent_company_id)
+                resolved = resolve_company_theme(company)
+                if resolved is not None:
+                    add_theme(look_by_theme, resolved, portion)
+                    lookthrough_themed_raw += portion
+                else:
+                    not_itemised_raw += portion
+            not_itemised_raw += value - allocated
+
+        keys = set(direct_by_theme) | set(look_by_theme)
+        rows_out = [
+            LookthroughThemeDetailRow(
+                theme=theme_display[key],
+                direct_value=_q(direct_by_theme[key]),
+                lookthrough_value=_q(look_by_theme[key]),
+                value=_q(direct_by_theme[key] + look_by_theme[key]),
+                pct=_pct(direct_by_theme[key] + look_by_theme[key], total_raw),
+            )
+            for key in keys
+        ]
+        rows_out.sort(key=lambda r: (-r.value, r.theme))
+        summary = LookthroughThemeSummary(
+            denominator_value=_q(total_raw),
+            direct_themed_value=_q(direct_themed_raw),
+            lookthrough_themed_value=_q(lookthrough_themed_raw),
+            not_itemised_value=_q(not_itemised_raw),
+            not_itemised_pct=_pct(not_itemised_raw, total_raw),
+            precedence_note=(
+                "Direct holdings use holding theme_tags first, then company.theme, then "
+                "workspace sector_theme_map; look-through fund constituents use company.theme "
+                "then sector_theme_map; unmatched positions stay in not_itemised (never rescaled)."
+            ),
+        )
+        return rows_out, summary
 
     @staticmethod
     def _coverage_row(

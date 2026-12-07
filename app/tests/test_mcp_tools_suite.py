@@ -101,6 +101,7 @@ async def test_mcp_tool_catalog_contains_all_expected_tools():
         "get_net_worth",
         "get_performance",
         "get_purification_estimate",
+        "get_sector_theme_map",
         "get_spending_budgets",
         "get_tax_profile",
         "get_tax_summary",
@@ -130,11 +131,13 @@ async def test_mcp_tool_catalog_contains_all_expected_tools():
         "reconcile_holdings",
         "set_company_details",
         "set_company_sector",
+        "set_company_theme",
         "set_fx_rate",
         "set_fx_rates",
         "set_holding_compliance",
         "set_holding_theme_tags",
         "set_instrument_price",
+        "set_sector_theme_map",
         "set_tax_loss_carry_forward",
         "simulate_sale",
         "update_spending_transaction",
@@ -146,7 +149,7 @@ async def test_mcp_tool_catalog_contains_all_expected_tools():
 
     missing = expected_tools - registered_tools
     assert not missing, f"Missing MCP tools from server: {missing}"
-    assert len(expected_tools) == 66
+    assert len(expected_tools) == 69
 
 
 @pytest.mark.anyio

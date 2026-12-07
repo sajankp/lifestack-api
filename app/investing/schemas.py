@@ -6,6 +6,7 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -17,6 +18,7 @@ from pydantic import (
 from app.investing.models import ComplianceVerdict, CorporateActionType, InstrumentType, OrderType
 from app.investing.sectors import normalise_sector
 from app.investing.tax.lock_in import suggested_lock_in_months
+from app.investing.theme_schemas import normalize_theme
 from app.spending.schemas import SourceMetadataResponse
 
 DIVIDEND_INCOME_TYPES = ("dividend", "interest", "coupon")
@@ -942,23 +944,17 @@ class DividendHistoryResponse(BaseModel):
     model_config = ConfigDict(json_encoders={Decimal: str})
 
 
-class CompanySectorRow(BaseModel):
-    """One ``set_company_sector`` row (spec-100).
+class _CompanyIdentifierRow(BaseModel):
+    """Shared company identifier fields & validation for bulk company updates."""
 
-    Exactly one company key: ``holding_public_id``, ``isin``, or
-    ``ticker`` + ``exchange``. ``sector`` is required (max 100 chars, GICS
-    names recommended; case/whitespace variants of GICS names are
-    canonicalised). ``industry`` / ``country_code`` are optional and only
-    written when provided.
-    """
-
+    company_id: uuid.UUID | None = Field(
+        default=None,
+        validation_alias=AliasChoices("company_id", "company_public_id"),
+    )
     holding_public_id: uuid.UUID | None = None
     isin: str | None = Field(default=None, max_length=20)
     ticker: str | None = Field(default=None, max_length=20)
     exchange: str | None = Field(default=None, max_length=50)
-    sector: str | None = Field(default=None, max_length=100)
-    industry: str | None = Field(default=None, max_length=100)
-    country_code: str | None = Field(default=None, max_length=10)
 
     @field_validator("isin", "ticker")
     @classmethod
@@ -969,6 +965,35 @@ class CompanySectorRow(BaseModel):
     @classmethod
     def _strip_exchange(cls, value: str | None) -> str | None:
         return value.strip() or None if value is not None else None
+
+    @model_validator(mode="after")
+    def _validate_company_key(self) -> "_CompanyIdentifierRow":
+        keys = [
+            self.company_id is not None,
+            self.holding_public_id is not None,
+            self.isin is not None,
+            self.ticker is not None or self.exchange is not None,
+        ]
+        if sum(keys) != 1:
+            raise ValueError(
+                "supply exactly one of company_id, holding_public_id, isin, or ticker plus exchange"
+            )
+        if (self.ticker is None) != (self.exchange is None):
+            raise ValueError("ticker and exchange must be supplied together")
+        return self
+
+
+class CompanySectorRow(_CompanyIdentifierRow):
+    """One ``set_company_sector`` row (spec-100 / spec-117).
+
+    Exactly one company key: ``company_id`` (or ``company_public_id``),
+    ``holding_public_id``, ``isin``, or ``ticker`` + ``exchange``.
+    ``sector`` is required (max 100 chars, GICS names canonicalised).
+    """
+
+    sector: str | None = Field(default=None, max_length=100)
+    industry: str | None = Field(default=None, max_length=100)
+    country_code: str | None = Field(default=None, max_length=10)
 
     @field_validator("sector", "industry")
     @classmethod
@@ -981,21 +1006,26 @@ class CompanySectorRow(BaseModel):
         return normalize_country_code_iso2(value)
 
     @model_validator(mode="after")
-    def _require_sector_and_one_key(self) -> "CompanySectorRow":
+    def _require_sector(self) -> "CompanySectorRow":
         if self.sector is None:
             raise ValueError("sector is required")
-        keys = [
-            self.holding_public_id is not None,
-            self.isin is not None,
-            self.ticker is not None or self.exchange is not None,
-        ]
-        if sum(keys) != 1:
-            raise ValueError(
-                "supply exactly one of holding_public_id, isin, or ticker plus exchange"
-            )
-        if (self.ticker is None) != (self.exchange is None):
-            raise ValueError("ticker and exchange must be supplied together")
         return self
+
+
+class CompanyThemeRow(_CompanyIdentifierRow):
+    """One ``set_company_theme`` row (spec-117).
+
+    Sets ``company.theme`` (pass ``None`` or blank string to clear it).
+    """
+
+    theme: str | None = Field(default=None, max_length=64)
+
+    @field_validator("theme")
+    @classmethod
+    def _normalise_optional_theme(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return normalize_theme(value)
 
 
 class PortfolioReportItem(BaseModel):

@@ -1610,7 +1610,7 @@
     },
     {
       "annotations": null,
-      "description": "Get look-through exposure by theme/company/sector/country.\n\nOmit ``group_by`` for every grouping, or pass one of company, sector,\ncountry, theme to limit the response to it.\n\nUses exactly one latest constituent snapshot per fund (newest by as_of_date, fetched_at).\nOTHER-* placeholder rows and unmapped companies go to \"not itemised\" (never rescaled).",
+      "description": "Get look-through exposure by theme/company/sector/country.\n\nOmit ``group_by`` for every grouping, or pass one of company, sector,\ncountry, theme to limit the response to it. Includes ``by_company[].theme``\nand additive ``by_theme_lookthrough`` + ``lookthrough_theme_summary``\n(with direct vs look-through split and denominator). Set\n``include_company_themes=True`` to also expose the look-through theme\nsplit on ``by_theme`` (default ``False`` keeps ``by_theme`` direct-only\nfor existing consumers).\n\nUses exactly one latest constituent snapshot per fund (newest by as_of_date, fetched_at).\nOTHER-* placeholder rows and unmapped companies go to \"not itemised\" (never rescaled).",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -1641,6 +1641,10 @@
               }
             ],
             "default": null
+          },
+          "include_company_themes": {
+            "default": false,
+            "type": "boolean"
           },
           "workspace_id": {
             "type": "integer"
@@ -1823,6 +1827,30 @@
       },
       "meta": null,
       "name": "get_purification_estimate",
+      "output_schema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "tags": [],
+      "title": null
+    },
+    {
+      "annotations": null,
+      "description": "Return the workspace's sector -> theme fallback rules (spec-117).\n\nUsed during look-through theme evaluation whenever a constituent or\nuntagged company has no explicit ``company.theme``. Requires ``mcp:read``.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "workspace_id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "workspace_id"
+        ],
+        "type": "object"
+      },
+      "meta": null,
+      "name": "get_sector_theme_map",
       "output_schema": {
         "additionalProperties": true,
         "type": "object"
@@ -3527,7 +3555,7 @@
     },
     {
       "annotations": null,
-      "description": "Set the sector (and optional industry and country) on companies, in bulk.\n\n``rows`` holds 1-200 entries. Each row identifies its company by\nexactly one of:\n\n- ``holding_public_id`` - a holding in this workspace; the company\n  behind that holding's instrument is updated.\n- ``isin`` - a company matched by ISIN, workspace-scoped or global.\n- ``ticker`` plus ``exchange`` - a company via an instrument listed\n  on that exchange, workspace-scoped or global.\n\n``sector`` is required on every row (free text, up to 100 characters).\nUse GICS names: Information Technology, Health Care, Financials,\nIndustrials, Energy, Consumer Staples, Consumer Discretionary,\nMaterials, Utilities, Communication Services, Real Estate. Case and\nextra whitespace are normalised (``health  care`` -> ``Health Care``)\nso variants never split an allocation bucket. ``industry`` (up to 100\ncharacters) and ``country_code`` are optional and only written when\nprovided. ETFs and mutual funds have no company; their sectors come\nfrom constituent snapshots.\n\nA global company is never edited in place: it is forked into a\nworkspace-scoped copy and this workspace's instruments and holdings\nare re-pointed to it (idempotent on re-run). Without ``confirmed`` the\ncall returns ``needs_confirmation`` and writes nothing. With it, each\nrow is applied atomically; a row that cannot be applied is reported in\n``errors`` while the other rows still apply, and an unexpected failure\nrolls back the whole call. Returns per-row ``before``/``after`` values.\nRequires the mcp:research scope.",
+      "description": "Set the sector (and optional industry and country) on companies, in bulk.\n\n``rows`` holds 1-200 entries. Each row identifies its company by\nexactly one of:\n\n- ``company_id`` (or ``company_public_id``) - UUID returned by\n  ``get_lookthrough_exposure(group_by=\"company\")``. Works for any\n  constituent-only or NULL-ticker company with no ISIN.\n- ``holding_public_id`` - a holding in this workspace; the company\n  behind that holding's instrument is updated.\n- ``isin`` - a company matched by ISIN, workspace-scoped or global.\n- ``ticker`` plus ``exchange`` - a company via an instrument listed\n  on that exchange, workspace-scoped or global.\n\n``sector`` is required on every row (free text, up to 100 characters).\nUse GICS names: Information Technology, Health Care, Financials,\nIndustrials, Energy, Consumer Staples, Consumer Discretionary,\nMaterials, Utilities, Communication Services, Real Estate. Case and\nextra whitespace are normalised (``health  care`` -> ``Health Care``)\nso variants never split an allocation bucket. ``industry`` (up to 100\ncharacters) and ``country_code`` are optional and only written when\nprovided. ETFs and mutual funds have no company; their sectors come\nfrom constituent snapshots.\n\nA global company is never edited in place: it is forked into a\nworkspace-scoped copy and this workspace's instruments and holdings\nare re-pointed to it (idempotent on re-run). Without ``confirmed`` the\ncall validates target resolution read-only and returns\n``needs_confirmation`` without writing. With it, each row is applied\natomically; a row that cannot be applied is reported in ``errors`` while\nthe other rows still apply. Returns per-row ``before``/``after``\nvalues. Requires the mcp:research scope.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -3554,6 +3582,42 @@
       },
       "meta": null,
       "name": "set_company_sector",
+      "output_schema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "tags": [],
+      "title": null
+    },
+    {
+      "annotations": null,
+      "description": "Set or clear the investment ``theme`` on companies in bulk (spec-117).\n\n``rows`` holds 1-200 entries. Each row identifies its company by\nexactly one of ``company_id`` (or ``company_public_id``),\n``holding_public_id``, ``isin``, or ``ticker`` + ``exchange``, and\nprovides ``theme`` (e.g. ``semis_ai``, ``it_hardware``; pass ``None`` or\n``\"\"`` to clear).\n\nGlobal companies are forked into a workspace copy before writing so\nshared reference rows are never mutated in place. Without ``confirmed``\nthe call resolves targets read-only and returns ``needs_confirmation``\nwithout writing. Requires the mcp:research scope.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmed": {
+            "default": false,
+            "type": "boolean"
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "workspace_id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "meta": null,
+      "name": "set_company_theme",
       "output_schema": {
         "additionalProperties": true,
         "type": "object"
@@ -3775,6 +3839,41 @@
       },
       "meta": null,
       "name": "set_instrument_price",
+      "output_schema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "tags": [],
+      "title": null
+    },
+    {
+      "annotations": null,
+      "description": "Replace the workspace's sector -> theme fallback mapping (spec-117).\n\nNormalises sector keys (e.g. ``information technology`` ->\n``Information Technology``) and trims theme names. Pass ``{}`` to clear\nall rules. Requires confirmation and the ``mcp:research`` scope.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmed": {
+            "default": false,
+            "type": "boolean"
+          },
+          "mapping": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "workspace_id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "mapping"
+        ],
+        "type": "object"
+      },
+      "meta": null,
+      "name": "set_sector_theme_map",
       "output_schema": {
         "additionalProperties": true,
         "type": "object"

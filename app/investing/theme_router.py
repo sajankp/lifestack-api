@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Query
 from app.core.dependencies import (
     get_current_user,
     get_current_workspace_id,
+    get_investing_sector_theme_map_service,
     get_investing_theme_exposure_service,
     get_investing_theme_tag_service,
     require_min_role,
@@ -23,8 +24,14 @@ from app.investing.theme_schemas import (
     HoldingThemeTagsReplace,
     HoldingThemeTagsResult,
     LookthroughExposureResponse,
+    SectorThemeMapResponse,
+    SectorThemeMapUpdate,
 )
-from app.investing.theme_service import HoldingThemeTagService, ThemeExposureService
+from app.investing.theme_service import (
+    HoldingThemeTagService,
+    SectorThemeMapService,
+    ThemeExposureService,
+)
 
 router = APIRouter()
 
@@ -36,6 +43,7 @@ async def get_lookthrough_exposure(
     _user: Annotated[dict, Depends(get_current_user)],
     as_of: date | None = None,
     group_by: GroupBy | None = None,
+    include_company_themes: bool = False,
 ):
     """Exposure by company / sector / country / theme with ETF and MF look-through.
 
@@ -43,8 +51,34 @@ async def get_lookthrough_exposure(
     and unknown companies are reported as "Not itemised" (never rescaled).
     """
     return await service.lookthrough_exposure(
-        workspace_id, as_of or datetime.now(UTC).date(), group_by
+        workspace_id,
+        as_of or datetime.now(UTC).date(),
+        group_by,
+        include_company_themes=include_company_themes,
     )
+
+
+@router.get("/analytics/sector-theme-map", response_model=SectorThemeMapResponse)
+async def get_sector_theme_map(
+    service: Annotated[SectorThemeMapService, Depends(get_investing_sector_theme_map_service)],
+    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
+    _user: Annotated[dict, Depends(get_current_user)],
+):
+    """Workspace-scoped sector -> theme fallback rules (spec-117)."""
+    return await service.get_map(workspace_id)
+
+
+@router.put("/analytics/sector-theme-map", response_model=SectorThemeMapResponse)
+async def put_sector_theme_map(
+    payload: SectorThemeMapUpdate,
+    service: Annotated[SectorThemeMapService, Depends(get_investing_sector_theme_map_service)],
+    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
+    _user: Annotated[dict, Depends(get_current_user)],
+    _role: Annotated[object, Depends(require_min_role("member"))],
+):
+    """Replace workspace-scoped sector -> theme fallback rules atomically (spec-117)."""
+    await service.set_map(workspace_id, payload.mapping)
+    return await service.get_map(workspace_id)
 
 
 @router.get("/analytics/allocation-vs-target", response_model=AllocationVsTargetResponse)

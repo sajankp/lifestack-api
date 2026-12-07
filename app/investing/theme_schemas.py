@@ -13,6 +13,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.investing.sectors import normalise_sector
+
 _WHITESPACE_RE = re.compile(r"\s+")
 
 GroupBy = Literal["company", "sector", "country", "theme"]
@@ -103,6 +105,7 @@ class LookthroughCompanyRow(BaseModel):
     company_ticker: str | None
     sector: str | None
     country_code: str | None
+    theme: str | None = None
     direct_value: Decimal
     lookthrough_value: Decimal
     total_value: Decimal
@@ -121,6 +124,54 @@ class LookthroughThemeRow(BaseModel):
     holdings_count: int
     value: Decimal
     pct: Decimal
+
+
+class LookthroughThemeDetailRow(BaseModel):
+    """Theme exposure row including direct + look-through decomposition (spec-117)."""
+
+    theme: str
+    direct_value: Decimal
+    lookthrough_value: Decimal
+    value: Decimal
+    pct: Decimal
+
+
+class LookthroughThemeSummary(BaseModel):
+    """Denominator and coverage metadata for look-through theme rollups."""
+
+    denominator_value: Decimal
+    direct_themed_value: Decimal
+    lookthrough_themed_value: Decimal
+    not_itemised_value: Decimal
+    not_itemised_pct: Decimal
+    precedence_note: str
+
+
+class SectorThemeMapResponse(BaseModel):
+    mapping: dict[str, str]
+    count: int
+
+
+class SectorThemeMapUpdate(BaseModel):
+    mapping: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("mapping")
+    @classmethod
+    def _validate_and_normalise_mapping(cls, raw: dict[str, str]) -> dict[str, str]:
+        cleaned: dict[str, str] = {}
+        for sector_raw, theme_raw in raw.items():
+            sector = normalise_sector(sector_raw)
+            if sector is None:
+                raise ValueError("sector key must not be empty")
+            if len(sector) > 100:
+                raise ValueError(f"sector '{sector}' exceeds 100 characters")
+            if sector in cleaned:
+                raise ValueError(f"duplicate sector key after normalisation: '{sector}'")
+            theme = normalize_theme(theme_raw)
+            if len(theme) > 64:
+                raise ValueError(f"theme '{theme}' exceeds 64 characters")
+            cleaned[sector] = theme
+        return dict(sorted(cleaned.items()))
 
 
 class FundCoverageRow(BaseModel):
@@ -149,6 +200,8 @@ class LookthroughExposureResponse(BaseModel):
     by_country: list[LookthroughBucketRow] | None = None
     by_theme: list[LookthroughThemeRow] | None = None
     unthemed_value: Decimal | None = None
+    by_theme_lookthrough: list[LookthroughThemeDetailRow] | None = None
+    lookthrough_theme_summary: LookthroughThemeSummary | None = None
     fund_coverage: list[FundCoverageRow] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     fx_as_of: datetime | None = None

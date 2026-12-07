@@ -12,7 +12,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.repository import BaseRepository
-from app.investing.models import Holding, HoldingThemeTag, InstrumentConstituent
+from app.investing.models import (
+    Holding,
+    HoldingThemeTag,
+    InstrumentConstituent,
+    InvestingSectorThemeMap,
+)
 
 
 class HoldingThemeTagRepository(BaseRepository[HoldingThemeTag]):
@@ -169,3 +174,49 @@ class LatestConstituentSnapshotRepository:
         for row in result.scalars().all():
             grouped.setdefault(row.instrument_id, []).append(row)
         return grouped
+
+
+class SectorThemeMapRepository(BaseRepository[InvestingSectorThemeMap]):
+    """Workspace-scoped sector -> theme fallback rules (spec-117)."""
+
+    async def list_for_workspace(self, workspace_id: int) -> list[InvestingSectorThemeMap]:
+        result = await self.session.execute(
+            select(InvestingSectorThemeMap)
+            .where(InvestingSectorThemeMap.workspace_id == workspace_id)
+            .order_by(InvestingSectorThemeMap.sector.asc(), InvestingSectorThemeMap.id.asc())
+        )
+        return list(result.scalars().all())
+
+    async def get_map(self, workspace_id: int) -> dict[str, str]:
+        rows = await self.list_for_workspace(workspace_id)
+        return {row.sector: row.theme for row in rows}
+
+    async def replace_map(
+        self, workspace_id: int, mapping: dict[str, str]
+    ) -> list[InvestingSectorThemeMap]:
+        existing_rows = await self.list_for_workspace(workspace_id)
+        existing = {row.sector: row for row in existing_rows}
+        now = datetime.now(UTC)
+
+        for sector, row in existing.items():
+            if sector not in mapping:
+                await self.session.delete(row)
+        await self.session.flush()
+
+        saved: list[InvestingSectorThemeMap] = []
+        for sector in sorted(mapping):
+            theme = mapping[sector]
+            row = existing.get(sector)
+            if row is None:
+                row = InvestingSectorThemeMap(
+                    workspace_id=workspace_id,
+                    sector=sector,
+                    theme=theme,
+                )
+            elif row.theme != theme:
+                row.theme = theme
+                row.updated_at = now
+            self.session.add(row)
+            saved.append(row)
+        await self.session.flush()
+        return saved

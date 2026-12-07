@@ -40,6 +40,7 @@ class Company(SQLModel, table=True):
     sector: str | None = Field(default=None, max_length=100)
     industry: str | None = Field(default=None, max_length=100)
     country_code: str | None = Field(default=None, max_length=10)
+    theme: str | None = Field(default=None, max_length=64)
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC), sa_type=sa.DateTime(timezone=True)
     )
@@ -224,6 +225,34 @@ class HoldingThemeTag(SQLModel, table=True):
             "holding_id", "theme", name="uq_investing_holding_theme_tag_holding_theme"
         ),
         sa.Index("ix_investing_holding_theme_tags_workspace_theme", "workspace_id", "theme"),
+    )
+
+
+class InvestingSectorThemeMap(SQLModel, table=True):
+    """Workspace-scoped sector -> theme fallback rule (spec-117).
+
+    Used during look-through theme rollups whenever a company carries no explicit
+    ``Company.theme`` and a holding has no more-specific direct tag.
+    """
+
+    __tablename__ = "investing_sector_theme_mappings"
+
+    id: int | None = Field(default=None, primary_key=True)
+    public_id: uuid.UUID = Field(default_factory=uuid.uuid4, index=True, unique=True)
+    workspace_id: int = Field(foreign_key="workspaces.id", index=True)
+    sector: str = Field(max_length=100)
+    theme: str = Field(max_length=64)
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC), sa_type=sa.DateTime(timezone=True)
+    )
+    updated_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC), sa_type=sa.DateTime(timezone=True)
+    )
+
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "workspace_id", "sector", name="uq_investing_sector_theme_workspace_sector"
+        ),
     )
 
 

@@ -56,8 +56,13 @@ from app.investing.tax_whatif_service import TaxWhatIfService
 from app.investing.theme_repository import (
     HoldingThemeTagRepository,
     LatestConstituentSnapshotRepository,
+    SectorThemeMapRepository,
 )
-from app.investing.theme_service import HoldingThemeTagService, ThemeExposureService
+from app.investing.theme_service import (
+    HoldingThemeTagService,
+    SectorThemeMapService,
+    ThemeExposureService,
+)
 
 
 def holding_service(session: Any) -> HoldingService:
@@ -119,12 +124,19 @@ def theme_exposure_service(session: Any) -> ThemeExposureService:
         FinanceSettingRepository(session),
         FxRateRepository(session),
         HoldingThemeTagRepository(session),
+        sector_theme_map_repo=SectorThemeMapRepository(session),
     )
 
 
 def theme_tag_service(session: Any) -> HoldingThemeTagService:
     return HoldingThemeTagService(
         HoldingThemeTagRepository(session),
+    )
+
+
+def sector_theme_map_service(session: Any) -> SectorThemeMapService:
+    return SectorThemeMapService(
+        SectorThemeMapRepository(session),
     )
 
 

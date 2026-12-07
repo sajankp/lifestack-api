@@ -47,6 +47,7 @@ def _company_snapshot(company: Company) -> dict[str, Any]:
         "sector": company.sector,
         "industry": company.industry,
         "country_code": company.country_code,
+        "theme": company.theme,
     }
 
 
@@ -148,6 +149,9 @@ class CompanyMergeService:
         if not keep.sector and drop.sector:
             keep.sector = drop.sector
             changed_fields.append("sector")
+        if not keep.theme and drop.theme:
+            keep.theme = drop.theme
+            changed_fields.append("theme")
         if changed_fields:
             keep.updated_at = datetime.now(UTC)
             self.session.add(keep)

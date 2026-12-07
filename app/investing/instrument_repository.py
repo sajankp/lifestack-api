@@ -242,6 +242,7 @@ class CompanyRepository(BaseRepository[Company]):
                     sector=company.sector,
                     industry=company.industry,
                     country_code=company.country_code,
+                    theme=company.theme,
                 )
             )
         assert copy.id is not None
