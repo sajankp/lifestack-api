@@ -53,7 +53,7 @@ def register(mcp: FastMCP) -> None:
         Returns the snapshot on or before ``as_of_date`` (latest snapshot by
         ``(as_of_date, fetched_at)`` counts when several exist), optionally
         filtered by ``source``. Each row carries the constituent company's
-        ``sector`` and ``industry`` where known.
+        ``sector``, ``industry``, and ``country_code`` where known.
         """
         try:
             instrument_id = uuid.UUID(instrument_public_id)
@@ -97,11 +97,12 @@ def register(mcp: FastMCP) -> None:
 
         Requires the dedicated mcp:research grant and explicit confirmation.
         Each constituent must include a ticker or ISIN and a decimal weight,
-        and may optionally carry ``sector`` and ``industry`` (free text, up to
-        100 characters each; GICS sector names are recommended). A provided
-        sector/industry fills an empty value on the constituent company; an
-        already-set value is overwritten only when ``overwrite_existing`` is
-        true.
+        and may optionally carry ``sector``, ``industry`` (free text, up to
+        100 characters each; GICS sector names are recommended), and
+        ``country_code`` (2-letter ISO code, e.g. ``US``, ``IN``). A provided
+        sector/industry/country_code fills an empty value on the constituent
+        company; an already-set value is overwritten only when
+        ``overwrite_existing`` is true.
         """
         if not confirmed:
             return {
@@ -325,26 +326,28 @@ def register(mcp: FastMCP) -> None:
         company_public_id: str,
         name: str | None = None,
         isin: str | None = None,
+        country_code: str | None = None,
         confirmed: bool = False,
     ) -> dict[str, Any]:
-        """Rename a company and/or set its ISIN, workspace-scoped.
+        """Rename, set the ISIN, and/or set the country code on a company, workspace-scoped.
 
         Edits one company visible in this workspace (global or a workspace
         copy). A global company is forked into a workspace copy first, so the
-        global record is never mutated in place. At least one of ``name`` or
-        ``isin`` must be provided. An ISIN already used by another company in
-        this workspace is rejected; a name may shadow a global record's name
-        (the workspace copy takes precedence for this workspace).
+        global record is never mutated in place. At least one of ``name``,
+        ``isin``, or ``country_code`` (2-letter ISO code, e.g. ``US``, ``IN``)
+        must be provided. An ISIN already used by another company in this
+        workspace is rejected; a name may shadow a global record's name (the
+        workspace copy takes precedence for this workspace).
 
         Without ``confirmed`` the call returns ``needs_confirmation`` and
         writes nothing. With it, the change is applied in a transaction and
         recorded in the audit trail (before/after plus changed fields).
         Requires the mcp:write scope.
         """
-        if name is None and isin is None:
+        if name is None and isin is None and country_code is None:
             return {
                 "status": "error",
-                "message": "provide at least one of name or isin",
+                "message": "provide at least one of name, isin, or country_code",
             }
         try:
             public_id = uuid.UUID(company_public_id)
@@ -363,13 +366,14 @@ def register(mcp: FastMCP) -> None:
                     "status": "needs_confirmation",
                     "needs_confirmation": True,
                     "message": (
-                        f"This will rename and/or set the ISIN of company "
+                        f"This will update details for company "
                         f"{company_public_id} in workspace {workspace_id}. "
                         "Confirm to continue."
                     ),
                     "company_public_id": company_public_id,
                     "requested_name": name,
                     "requested_isin": isin,
+                    "requested_country_code": country_code,
                 }
             try:
                 outcome = await services.company_sector_service(session).set_company_details(
@@ -377,6 +381,7 @@ def register(mcp: FastMCP) -> None:
                     public_id,
                     name=name,
                     isin=isin,
+                    country_code=country_code,
                 )
                 await AuditLogger(session).log(
                     workspace_id=workspace_id,
@@ -391,7 +396,7 @@ def register(mcp: FastMCP) -> None:
                         "after": outcome["after"],
                         "changed_fields": [
                             k
-                            for k in ("name", "isin")
+                            for k in ("name", "isin", "country_code")
                             if outcome["before"][k] != outcome["after"][k]
                         ],
                     },
@@ -415,7 +420,9 @@ def register(mcp: FastMCP) -> None:
                 + (
                     "; changed: "
                     + ", ".join(
-                        k for k in ("name", "isin") if outcome["before"][k] != outcome["after"][k]
+                        k
+                        for k in ("name", "isin", "country_code")
+                        if outcome["before"][k] != outcome["after"][k]
                     )
                     if outcome["changed"]
                     else ""

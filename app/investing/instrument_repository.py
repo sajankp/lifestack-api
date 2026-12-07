@@ -25,6 +25,14 @@ def normalize_company_name(name: str) -> str:
     return _WHITESPACE_RE.sub(" ", stripped).strip()
 
 
+def normalize_country_code(country_code: str | None) -> str | None:
+    """Strip and uppercase an optional country code, returning ``None`` when blank."""
+    if country_code is None:
+        return None
+    cleaned = country_code.strip().upper()
+    return cleaned or None
+
+
 class InstrumentRepository(BaseRepository[Instrument]):
     async def list_workspace(self, workspace_id: int) -> Sequence[Instrument]:
         result = await self.session.execute(
@@ -338,6 +346,7 @@ class CompanyRepository(BaseRepository[Company]):
         """
         isin = isin.strip().upper() if isin else None
         ticker = ticker.strip().upper() if ticker else None
+        country_code = normalize_country_code(country_code)
         candidates = await self._scope_candidates(workspace_id)
 
         isin_company: Company | None = None
@@ -394,6 +403,9 @@ class CompanyRepository(BaseRepository[Company]):
             if normalize_company_name(candidate.name) == normalized_target:
                 return candidate
 
+        if country_code is None and isinstance(self.session, AsyncSession):
+            country_code = await self._lookup_reference_country_code(isin=isin, ticker=ticker)
+
         return await self.create(
             Company(
                 workspace_id=workspace_id,
@@ -403,6 +415,27 @@ class CompanyRepository(BaseRepository[Company]):
                 country_code=country_code,
             )
         )
+
+    async def _lookup_reference_country_code(
+        self, *, isin: str | None, ticker: str | None
+    ) -> str | None:
+        ref_repo = ReferenceSecurityRepository(self.session)
+        if isin:
+            ref = await ref_repo.get_by_isin(isin)
+            if ref is not None:
+                code = normalize_country_code(ref.country_code)
+                if code:
+                    return code
+        if ticker:
+            candidates = await ref_repo.list_by_ticker(ticker)
+            codes = {
+                code
+                for candidate in candidates
+                if (code := normalize_country_code(candidate.country_code)) is not None
+            }
+            if len(codes) == 1:
+                return next(iter(codes))
+        return None
 
 
 class ReferenceSecurityRepository(BaseRepository[ReferenceSecurity]):

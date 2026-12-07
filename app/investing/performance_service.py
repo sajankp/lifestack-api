@@ -652,7 +652,14 @@ class PerformanceService:
         holdings, _ = await self.holding_repo.get_all(workspace_id, limit=10000, offset=0)
         open_holdings = [h for h in holdings if h.quantity != 0]
 
-        cash_balances = await self.cash_repo.get_latest_per_account_currency(workspace_id)
+        cash_as_of = (
+            effective_display_as_of(datetime.combine(today, datetime.max.time(), tzinfo=UTC))
+            if as_of is not None
+            else None
+        )
+        cash_balances = await self.cash_repo.get_latest_per_account_currency(
+            workspace_id, as_of=cash_as_of
+        )
         if self.account_repo is not None:
             accounts, _ = await self.account_repo.list_workspace_accounts(
                 workspace_id, limit=10000, offset=0
@@ -660,27 +667,30 @@ class PerformanceService:
             brokerage_ids = {a.id for a in accounts if a.account_type == "brokerage"}
             cash_balances = [c for c in cash_balances if c.account_id in brokerage_ids]
 
+        all_currencies = {h.currency.upper() for h in open_holdings} | {
+            c.currency.upper() for c in cash_balances
+        }
+        lookthrough_warnings: list[str] = []
+
         # Determine reporting currency: workspace setting first, then the single
-        # held currency, then the default -- never seed with "USD" first, which
-        # silently preferred USD over the look-through engine's basis.
+        # held currency, else DEFAULT_REPORTING_CURRENCY ("INR") with a warning
+        # so Asset Classes and Sectors share one currency basis (spec-116).
         reporting_currency: str | None = None
         if self.finance_setting_repo is not None:
             settings = await self.finance_setting_repo.get_by_workspace(workspace_id)
             if settings and settings.reporting_currency_code:
                 reporting_currency = settings.reporting_currency_code.upper()
-        if reporting_currency is None and open_holdings:
-            reporting_currency = open_holdings[0].currency.upper()
-        if reporting_currency is None and cash_balances:
-            reporting_currency = cash_balances[0].currency.upper()
+        if reporting_currency is None and len(all_currencies) == 1:
+            reporting_currency = next(iter(all_currencies))
         if reporting_currency is None:
             reporting_currency = DEFAULT_REPORTING_CURRENCY
+            if len(all_currencies) > 1:
+                lookthrough_warnings.append(
+                    f"No reporting currency configured; valuing in {DEFAULT_REPORTING_CURRENCY}"
+                )
 
         # FX rates if needed
-        all_currencies = {h.currency.upper() for h in open_holdings} | {
-            c.currency.upper() for c in cash_balances
-        }
         fx_lookup: dict[tuple[str, str], FxRate] = {}
-        lookthrough_warnings: list[str] = []
         if self.fx_rate_repo is not None and any(c != reporting_currency for c in all_currencies):
             pairs = _build_required_pairs(all_currencies, reporting_currency)
             as_of_dt = datetime.combine(today, datetime.max.time(), tzinfo=UTC)

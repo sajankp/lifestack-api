@@ -1521,7 +1521,7 @@
     },
     {
       "annotations": null,
-      "description": "Read the latest sourced ETF or mutual-fund constituent snapshot.\n\nReturns the snapshot on or before ``as_of_date`` (latest snapshot by\n``(as_of_date, fetched_at)`` counts when several exist), optionally\nfiltered by ``source``. Each row carries the constituent company's\n``sector`` and ``industry`` where known.",
+      "description": "Read the latest sourced ETF or mutual-fund constituent snapshot.\n\nReturns the snapshot on or before ``as_of_date`` (latest snapshot by\n``(as_of_date, fetched_at)`` counts when several exist), optionally\nfiltered by ``source``. Each row carries the constituent company's\n``sector``, ``industry``, and ``country_code`` where known.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -3462,7 +3462,7 @@
     },
     {
       "annotations": null,
-      "description": "Rename a company and/or set its ISIN, workspace-scoped.\n\nEdits one company visible in this workspace (global or a workspace\ncopy). A global company is forked into a workspace copy first, so the\nglobal record is never mutated in place. At least one of ``name`` or\n``isin`` must be provided. An ISIN already used by another company in\nthis workspace is rejected; a name may shadow a global record's name\n(the workspace copy takes precedence for this workspace).\n\nWithout ``confirmed`` the call returns ``needs_confirmation`` and\nwrites nothing. With it, the change is applied in a transaction and\nrecorded in the audit trail (before/after plus changed fields).\nRequires the mcp:write scope.",
+      "description": "Rename, set the ISIN, and/or set the country code on a company, workspace-scoped.\n\nEdits one company visible in this workspace (global or a workspace\ncopy). A global company is forked into a workspace copy first, so the\nglobal record is never mutated in place. At least one of ``name``,\n``isin``, or ``country_code`` (2-letter ISO code, e.g. ``US``, ``IN``)\nmust be provided. An ISIN already used by another company in this\nworkspace is rejected; a name may shadow a global record's name (the\nworkspace copy takes precedence for this workspace).\n\nWithout ``confirmed`` the call returns ``needs_confirmation`` and\nwrites nothing. With it, the change is applied in a transaction and\nrecorded in the audit trail (before/after plus changed fields).\nRequires the mcp:write scope.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -3472,6 +3472,17 @@
           "confirmed": {
             "default": false,
             "type": "boolean"
+          },
+          "country_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "isin": {
             "anyOf": [
@@ -4587,7 +4598,7 @@
     },
     {
       "annotations": null,
-      "description": "Replace one sourced ETF or mutual-fund constituent snapshot.\n\nRequires the dedicated mcp:research grant and explicit confirmation.\nEach constituent must include a ticker or ISIN and a decimal weight,\nand may optionally carry ``sector`` and ``industry`` (free text, up to\n100 characters each; GICS sector names are recommended). A provided\nsector/industry fills an empty value on the constituent company; an\nalready-set value is overwritten only when ``overwrite_existing`` is\ntrue.",
+      "description": "Replace one sourced ETF or mutual-fund constituent snapshot.\n\nRequires the dedicated mcp:research grant and explicit confirmation.\nEach constituent must include a ticker or ISIN and a decimal weight,\nand may optionally carry ``sector``, ``industry`` (free text, up to\n100 characters each; GICS sector names are recommended), and\n``country_code`` (2-letter ISO code, e.g. ``US``, ``IN``). A provided\nsector/industry/country_code fills an empty value on the constituent\ncompany; an already-set value is overwritten only when\n``overwrite_existing`` is true.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {

@@ -26,7 +26,7 @@ from app.investing.repository import (
     HoldingRepository,
     InstrumentRepository,
 )
-from app.investing.schemas import CompanySectorRow
+from app.investing.schemas import CompanySectorRow, normalize_country_code_iso2
 
 
 class SectorRowError(Exception):
@@ -170,15 +170,23 @@ class CompanySectorService:
         *,
         name: str | None = None,
         isin: str | None = None,
+        country_code: str | None = None,
     ) -> dict[str, Any]:
-        """Rename and/or set the ISIN on one workspace-visible company.
+        """Rename, set ISIN, and/or set country code on one workspace-visible company.
 
         A global company is forked into a workspace copy first, so the global
-        record is never mutated in place. Returns ``{"company_public_id",
-        "name", "isin", "forked_from_global", "changed", "before", "after"}``.
-        Raises :class:`SectorRowError` for a reason the caller can act on
-        (company not visible, name/ISIN already taken by another company).
+        record is never mutated in place. Returns ``{"company_id",
+        "company_public_id", "company_name", "company_isin",
+        "company_country_code", "forked_from_global", "changed", "before",
+        "after"}``. Raises :class:`SectorRowError` for a reason the caller can
+        act on (company not visible, invalid country code, name/ISIN already
+        taken by another company).
         """
+        try:
+            normalized_country = normalize_country_code_iso2(country_code)
+        except ValueError as exc:
+            raise SectorRowError(str(exc)) from exc
+
         company = await self.company_repo.get_by_public_id(workspace_id, company_public_id)
         if company is None:
             raise SectorRowError(f"company '{company_public_id}' not found in this workspace")
@@ -187,7 +195,11 @@ class CompanySectorService:
         if forked:
             company = await self.company_repo.fork_for_workspace(workspace_id, company)
 
-        before = {"name": company.name, "isin": company.isin}
+        before = {
+            "name": company.name,
+            "isin": company.isin,
+            "country_code": company.country_code,
+        }
         changed = False
         if name is not None:
             name = name.strip()
@@ -219,15 +231,23 @@ class CompanySectorService:
                     raise SectorRowError(f"ISIN '{isin}' is already used by '{existing.name}'")
                 company.isin = isin
                 changed = True
+        if normalized_country is not None and normalized_country != company.country_code:
+            company.country_code = normalized_country
+            changed = True
         if changed:
             company.updated_at = datetime.now(UTC)
             await self.company_repo.save(company)
-        after = {"name": company.name, "isin": company.isin}
+        after = {
+            "name": company.name,
+            "isin": company.isin,
+            "country_code": company.country_code,
+        }
         return {
             "company_id": company.id,
             "company_public_id": str(company.public_id),
             "company_name": company.name,
             "company_isin": company.isin,
+            "company_country_code": company.country_code,
             "forked_from_global": forked,
             "changed": changed,
             "before": before,
