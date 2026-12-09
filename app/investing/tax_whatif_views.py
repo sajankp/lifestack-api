@@ -250,14 +250,16 @@ def harvest_response(report: HarvestReport, limit: int) -> dict[str, Any]:
         "missing_fx_currencies": report.missing_fx_currencies,
         "warnings": report.warnings,
         "assumptions": [
-            "saves_now_inr is the drop in this year's estimated tax if only that lot is sold now: "
-            "the engine's tax on the year's realised gains, with and without the lot's loss. Losses "
-            "are set off against the highest-taxed gain first (a long-term loss only against "
-            "long-term gains), after any recorded brought-forward losses; surcharge, cess and the "
-            "₹1.25 lakh Sec 112A exemption are included. Foreign short-term gains use your slab "
-            "(or stcg_rate_percent if you pass one).",
-            "Each lot is valued on its own against the year so far. Selling several together saves "
-            "less than the sum when they compete for the same gains.",
+            "saves_now_inr is the drop in this year's estimated tax if that FIFO slice of the holding "
+            "is sold now: lots within a holding are evaluated cumulatively in FIFO order (selling a "
+            "later lot sells all earlier sellable lots first, so earlier gains/losses are included; "
+            "a later loss lot is only offered when the combined FIFO sale is a net loss). Losses are "
+            "set off against the highest-taxed gain first (a long-term loss only against long-term "
+            "gains), after any recorded brought-forward losses; surcharge, cess and the ₹1.25 lakh "
+            "Sec 112A exemption are included. Foreign short-term gains use your slab (or "
+            "stcg_rate_percent if you pass one).",
+            "Each candidate is valued on its own against the year so far. Selling across multiple "
+            "holdings together saves less than the sum when they compete for the same gains.",
             "A loss that saves nothing now (no gain can absorb it) is shown in "
             "adds_to_carry_forward_inr instead; it only carries forward if the return is filed on "
             "time.",

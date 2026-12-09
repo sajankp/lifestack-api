@@ -564,14 +564,16 @@ async def test_harvest_ranks_flags_stale_and_missing_prices_and_fx(
     for c in res["candidates"]:
         by_symbol.setdefault(c["symbol"], []).append(c)
 
-    # AAPL short-term lot: 350 USD = 33,250 INR. The 28,500 INR foreign short-term gain absorbs
-    # 28,500 of it at 30% + 4% cess = 8,892; the other 4,750 would be carried forward.
+    # Under FIFO, selling the AAPL short-term lot also sells the older long-term lot first:
+    # 15 units total, 550 USD loss = 19,000 INR LT + 33,250 INR ST. The 28,500 INR foreign ST gain
+    # absorbs 28,500 of the ST loss at 30% + 4% cess = 8,892; 19,000 LT + 4,750 ST = 23,750 carries.
     aapl_st = next(c for c in by_symbol["AAPL"] if not c["is_long_term"])
-    assert Decimal(aapl_st["unrealised_loss_native"]) == Decimal("350.00")
+    assert Decimal(aapl_st["quantity"]) == Decimal("15")
+    assert Decimal(aapl_st["unrealised_loss_native"]) == Decimal("550.00")
     assert Decimal(aapl_st["saves_now_inr"]) == Decimal("8892.00")
     assert Decimal(aapl_st["tax_saved_inr"]) == Decimal("8892.00")
     assert Decimal(aapl_st["tax_saved_native"]) == Decimal("93.60")  # 8,892 / 95
-    assert Decimal(aapl_st["adds_to_carry_forward_inr"]) == Decimal("4750.00")
+    assert Decimal(aapl_st["adds_to_carry_forward_inr"]) == Decimal("23750.00")
     assert aapl_st["price_is_stale"] is False
     # AAPL long-term lot: 200 USD = 19,000 INR, but only a long-term gain can absorb it: none.
     aapl_lt = next(c for c in by_symbol["AAPL"] if c["is_long_term"])

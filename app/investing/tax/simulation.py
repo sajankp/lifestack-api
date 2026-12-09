@@ -733,11 +733,54 @@ class HarvestCandidate:
     loss_inr: Decimal | None = None
 
 
+_AVG_COST_PRECISION = Decimal("0.000001")
+
+
 def _carried_out(computation) -> Decimal:
     """Loss left over after this year's set-off: unabsorbed, plus brought-forward not used."""
     unabsorbed = sum(computation.unabsorbed_loss.values(), ZERO)
     unused_bf = sum((u.remaining_inr for u in computation.carry_forward_remaining), ZERO)
     return unabsorbed + unused_bf
+
+
+def _harvest_reason(
+    *,
+    loss: Decimal,
+    loss_inr: Decimal | None,
+    saves_now: Decimal | None,
+    adds: Decimal | None,
+    fx_rate: Decimal | None,
+    long_term: bool,
+    prefix_len: int,
+    has_mixed_terms: bool,
+) -> str:
+    term_label = "Long-term" if long_term else "Short-term"
+    if prefix_len == 1:
+        lead = f"{term_label} loss of {loss}"
+    elif has_mixed_terms:
+        lead = f"Net loss of {loss} across {prefix_len} FIFO lots (mixed long/short-term)"
+    else:
+        lead = f"Net {term_label.lower()} loss of {loss} across {prefix_len} FIFO lots"
+
+    if saves_now is None:
+        tail = (
+            "The year's realised gains could not be computed, so no saving is shown."
+            if fx_rate is not None
+            else "No INR rate for this currency, so no saving is shown."
+        )
+        return f"{lead}. {tail}"
+    if saves_now > ZERO:
+        carry = (
+            f" {_inr(adds)} more is banked as a loss to carry forward."
+            if adds and adds > ZERO
+            else ""
+        )
+        return f"{lead} ({_inr(loss_inr)}): realising it saves {_inr(saves_now)} this year.{carry}"
+    return (
+        f"{lead} ({_inr(loss_inr)}): saves nothing this year, "
+        f"as no gain can absorb it; {_inr(adds)} would be added to the loss to carry "
+        "forward (if the return is filed on time)."
+    )
 
 
 def harvest_candidates(
@@ -752,23 +795,24 @@ def harvest_candidates(
     carry_forward_rows: Sequence[CarryForwardRow] = (),
     baseline_available: bool = True,
 ) -> list[HarvestCandidate]:
-    """Unrealised-loss lots across holdings, ranked by the tax realising them would save now.
+    """Cumulative FIFO exit points that realise a net loss, ranked by tax saved this year.
 
-    A lot qualifies when its current price is below its cost basis. Its saving is the engine diff
-    (spec-114): ``tax(this year so far) - tax(this year so far + this lot's loss)``, run through
-    :func:`tax_from_buckets` so set-off, the exemption and the slab behave exactly as in the
-    estimate. A loss no gain can absorb saves ``0`` now but adds to the carry-forward. Each lot is
-    valued on its own, not cumulatively. The realised position (``realised_buckets``, INR gain per
-    ``(regime, term)`` bucket) is computed once by the caller: no replay happens here.
+    Lots within each holding are walked in FIFO order (oldest first; locked lots excluded).
+    Selling lot ``k`` requires selling all sellable lots ``1..k`` ahead of it, so each candidate
+    represents the cumulative FIFO prefix ``1..k`` ending at a losing lot whose combined P&L is a
+    net loss (and never increases this year's tax). Each lot in the prefix contributes its own P&L
+    to its ``(regime, term)`` bucket in :func:`tax_from_buckets`, so mixed-gain/loss and
+    mixed-term prefixes are valued by the same engine as the tax estimate.
 
-    ``stcg_rate_pct`` still overrides the slab rate used for foreign short-term gains.
-    ``baseline_available=False`` (the year's gains could not be computed) values nothing.
+    Each candidate is valued on its own against ``realised_buckets`` (computed once by the caller;
+    no replay happens here). ``stcg_rate_pct`` overrides the slab rate for foreign short-term gains;
+    ``baseline_available=False`` values nothing.
 
     Holdings may be in different currencies, so ranking is by the INR figure. ``fx_rates`` maps a
-    currency code to its INR rate (INR itself is always 1). Ranking tiers, best first: lots that
-    save tax now (largest first); lots valued at ``0`` now (largest carry-forward first); lots
-    that could not be valued because the baseline is unavailable (largest loss first); lots in a
-    currency with no rate (largest native loss first).
+    currency code to its INR rate (INR itself is always 1). Ranking tiers, best first: candidates
+    that save tax now (largest first); candidates valued at ``0`` now (largest carry-forward
+    first); candidates that could not be valued because the baseline is unavailable (largest loss
+    first); candidates in a currency with no rate (largest native loss first).
     """
     if as_of is None:
         as_of = datetime.now(UTC)
@@ -790,31 +834,58 @@ def harvest_candidates(
             continue
         regime_spec = REGIME_SPECS[holding.regime]
         fx_rate = rates.get(holding.currency.upper())
-        for lot in holding.lots:
-            if lot.quantity <= 0:
-                continue
-            if is_locked_on(lot.acquired_at, holding.lock_in_months, as_of):
-                continue  # still in its lock-in: it cannot be sold to book the loss
-            loss = (lot.cost_per_unit - price) * lot.quantity
-            if loss <= ZERO:
-                continue
-            loss = loss.quantize(MONEY)
+        sellable_lots = sorted(
+            (
+                lot
+                for lot in holding.lots
+                if lot.quantity > 0
+                and not is_locked_on(lot.acquired_at, holding.lock_in_months, as_of)
+            ),
+            key=_lot_order,
+        )
+        cum_qty = ZERO
+        cum_cost = ZERO
+        cum_pnl_native = ZERO
+        term_pnl_native: dict[str, Decimal] = {"long_term": ZERO, "short_term": ZERO}
+        terms_seen: set[str] = set()
+
+        for prefix_len, lot in enumerate(sellable_lots, start=1):
+            lot_pnl_native = (price - lot.cost_per_unit) * lot.quantity
             long_term = _holding_period(lot.acquired_at, as_of, regime_spec).is_long_term
             term = "long_term" if long_term else "short_term"
-            term_label = "Long-term" if long_term else "Short-term"
-            loss_inr = (loss * fx_rate).quantize(MONEY) if fx_rate is not None else None
 
+            cum_qty += lot.quantity
+            cum_cost += lot.cost_per_unit * lot.quantity
+            cum_pnl_native += lot_pnl_native
+            term_pnl_native[term] += lot_pnl_native
+            terms_seen.add(term)
+
+            # A winning lot cannot improve a prior FIFO prefix; skip prefixes ending at >= 0,
+            # and never suggest a cumulative FIFO sale whose overall P&L is not a net loss.
+            if lot_pnl_native >= ZERO or cum_pnl_native >= ZERO:
+                continue
+            loss = (-cum_pnl_native).quantize(MONEY)
+            if loss <= ZERO:
+                continue
+
+            loss_inr = (loss * fx_rate).quantize(MONEY) if fx_rate is not None else None
             saves_now: Decimal | None = None
             adds: Decimal | None = None
-            if base is not None and loss_inr is not None:
-                key = (holding.regime, term)
-                after = tax_from_buckets(
-                    {**buckets, key: buckets.get(key, ZERO) - loss_inr},
-                    tax_profile,
-                    carry_forward_rows,
-                )
-                saves_now = max(ZERO, (base.total_tax_inr - after.total_tax_inr)).quantize(MONEY)
+            if base is not None and fx_rate is not None:
+                after_buckets = dict(buckets)
+                for bucket_term, pnl_native in term_pnl_native.items():
+                    if pnl_native != ZERO:
+                        key = (holding.regime, bucket_term)
+                        after_buckets[key] = after_buckets.get(key, ZERO) + (
+                            pnl_native * fx_rate
+                        ).quantize(MONEY)
+                after = tax_from_buckets(after_buckets, tax_profile, carry_forward_rows)
+                raw_diff = (base.total_tax_inr - after.total_tax_inr).quantize(MONEY)
+                if raw_diff < ZERO:
+                    continue
+                saves_now = raw_diff
                 adds = max(ZERO, _carried_out(after) - base_carried).quantize(MONEY)
+
             saved_native = (
                 (saves_now / fx_rate).quantize(MONEY)
                 if saves_now is not None and fx_rate is not None
@@ -825,35 +896,28 @@ def harvest_candidates(
                 if saves_now is not None and loss_inr
                 else None
             )
-            if saves_now is None:
-                reason = f"{term_label} loss of {loss}. " + (
-                    "The year's realised gains could not be computed, so no saving is shown."
-                    if fx_rate is not None
-                    else "No INR rate for this currency, so no saving is shown."
-                )
-            elif saves_now > ZERO:
-                reason = (
-                    f"{term_label} loss of {loss} ({_inr(loss_inr)}): realising it saves "
-                    f"{_inr(saves_now)} this year."
-                    + (
-                        f" {_inr(adds)} more is banked as a loss to carry forward."
-                        if adds and adds > ZERO
-                        else ""
-                    )
-                )
-            else:
-                reason = (
-                    f"{term_label} loss of {loss} ({_inr(loss_inr)}): saves nothing this year, "
-                    f"as no gain can absorb it; {_inr(adds)} would be added to the loss to carry "
-                    "forward (if the return is filed on time)."
-                )
+            effective_cost = (
+                lot.cost_per_unit
+                if prefix_len == 1
+                else (cum_cost / cum_qty).quantize(_AVG_COST_PRECISION)
+            )
+            reason = _harvest_reason(
+                loss=loss,
+                loss_inr=loss_inr,
+                saves_now=saves_now,
+                adds=adds,
+                fx_rate=fx_rate,
+                long_term=long_term,
+                prefix_len=prefix_len,
+                has_mixed_terms=len(terms_seen) > 1,
+            )
             candidates.append(
                 HarvestCandidate(
                     holding_id=holding.holding_id,
                     symbol=holding.symbol,
                     lot_id=lot.lot_id,
-                    quantity=lot.quantity,
-                    cost_per_unit=lot.cost_per_unit,
+                    quantity=cum_qty,
+                    cost_per_unit=effective_cost,
                     current_price=price,
                     unrealised_loss_native=loss,
                     regime=holding.regime,

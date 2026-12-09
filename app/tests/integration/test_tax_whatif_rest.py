@@ -313,12 +313,22 @@ async def test_harvest_is_valued_by_the_engine_not_a_flat_rate(client: AsyncClie
     assert res.status_code == 200, res.text
     body = res.json()
     assert body["candidate_count"] == 4
+    expected_by_key = {
+        ("MSFT", Decimal("30")): (Decimal("8892.00"), Decimal("93.60")),
+        ("MSFT", Decimal("20")): (Decimal("5928.00"), Decimal("62.40")),
+        ("MSFT", Decimal("10")): (Decimal("2964.00"), Decimal("31.20")),
+        ("NVDA", Decimal("10")): (Decimal("2964.00"), Decimal("31.20")),
+    }
+    seen_keys = set()
     for candidate in body["candidates"]:
-        # 9,500 INR of loss against a 28,500 INR foreign short-term gain at 30% + 4% cess.
-        assert Decimal(candidate["saves_now_inr"]) == Decimal("2964.00")
-        assert Decimal(candidate["tax_saved_inr"]) == Decimal("2964.00")
+        key = (candidate["symbol"], Decimal(candidate["quantity"]))
+        seen_keys.add(key)
+        expected_inr, expected_native = expected_by_key[key]
+        assert Decimal(candidate["saves_now_inr"]) == expected_inr
+        assert Decimal(candidate["tax_saved_inr"]) == expected_inr
         assert Decimal(candidate["adds_to_carry_forward_inr"]) == 0
-        assert Decimal(candidate["tax_saved_native"]) == Decimal("31.20")  # 2,964 / 95
+        assert Decimal(candidate["tax_saved_native"]) == expected_native
+    assert seen_keys == set(expected_by_key)
     # One pass of the computation get_tax_summary uses: a replay per symbol (AAPL, MSFT, NVDA),
     # never one per candidate (4 here). The single-symbol case below pins "once per request".
     assert calls == 3 < body["candidate_count"]

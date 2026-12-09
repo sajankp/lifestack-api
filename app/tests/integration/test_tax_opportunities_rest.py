@@ -183,6 +183,66 @@ async def test_a_loss_no_gain_can_absorb_is_not_an_opportunity(client: AsyncClie
     assert (await _get(client))["opportunities"] == []
 
 
+@pytest.mark.asyncio
+async def test_fifo_later_loss_behind_gains_excluded_when_overall_is_a_gain(client: AsyncClient):
+    ctx = await _setup(client, "opp-fifo-gain")
+    await _buy(ctx, client, "SOLD", "10", "100", days_ago=200)
+    await _order(
+        client, ctx["account"], "sell", "SOLD", "10", "200", NOW - timedelta(days=10), "INR"
+    )
+    # 3 lots: +500, +300, -500 at current price 100 -> overall +300 gain under FIFO.
+    await _buy(ctx, client, "MIXED", "10", "50", days_ago=120)
+    await _buy(ctx, client, "MIXED", "10", "70", days_ago=90)
+    await _buy(ctx, client, "MIXED", "10", "150", days_ago=60)
+    await _set_price(ctx["workspace_id"], "MIXED", "100")
+
+    harvest = (await client.get(HARVEST)).json()
+    assert harvest["candidates"] == []
+    assert (await _get(client))["opportunities"] == []
+
+
+@pytest.mark.asyncio
+async def test_fifo_later_loss_behind_gains_suggests_all_lots_when_overall_is_a_loss(
+    client: AsyncClient,
+):
+    ctx = await _setup(client, "opp-fifo-loss")
+    await _buy(ctx, client, "SOLD", "10", "100", days_ago=200)
+    await _order(
+        client, ctx["account"], "sell", "SOLD", "10", "200", NOW - timedelta(days=10), "INR"
+    )
+    # 3 lots: +100, +100, -500 at current price 100 -> overall -300 loss across 30 units.
+    await _buy(ctx, client, "MIXED", "10", "90", days_ago=120)
+    await _buy(ctx, client, "MIXED", "10", "90", days_ago=90)
+    await _buy(ctx, client, "MIXED", "10", "150", days_ago=60)
+    await _set_price(ctx["workspace_id"], "MIXED", "100")
+
+    [item] = (await _get(client))["opportunities"]
+    assert item["kind"] == "harvest_loss"
+    assert item["symbol"] == "MIXED"
+    assert Decimal(item["quantity"]) == 30
+    assert Decimal(item["saves_inr"]) == Decimal("62.40")  # 300 x 20.8%
+
+
+@pytest.mark.asyncio
+async def test_opportunities_picks_one_best_fifo_slice_per_holding(client: AsyncClient):
+    ctx = await _setup(client, "opp-fifo-dedup")
+    await _buy(ctx, client, "SOLD", "10", "100", days_ago=200)
+    await _order(
+        client, ctx["account"], "sell", "SOLD", "10", "115", NOW - timedelta(days=10), "INR"
+    )  # +150 gain
+    # 2 losing lots: -200 each. Lot 1 alone (10 units) saturates the +150 gain -> saves 31.20.
+    await _buy(ctx, client, "LOSER", "10", "120", days_ago=120)
+    await _buy(ctx, client, "LOSER", "10", "120", days_ago=60)
+    await _set_price(ctx["workspace_id"], "LOSER", "100")
+
+    body = await _get(client)
+    [item] = body["opportunities"]
+    assert item["symbol"] == "LOSER"
+    assert Decimal(item["quantity"]) == 10
+    assert Decimal(item["saves_inr"]) == Decimal("31.20")
+    assert Decimal(body["total_saves_this_fy_inr"]) == Decimal("31.20")
+
+
 # ------------------------------------------------------------------- ranking
 
 
