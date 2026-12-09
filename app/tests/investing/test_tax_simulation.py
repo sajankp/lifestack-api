@@ -479,22 +479,26 @@ class TestHarvestCandidates:
             profile=_SLAB30,
         )
         assert [c.holding_id for c in candidates] == [2, 2, 1]
-        # Each loss is 1,000 USD = 90,000 INR. Short-term at 30% + 4% cess = 28,080 INR
-        # (tie broken by input order); long-term at 12.5% + 4% cess = 11,700 INR.
+        # Under FIFO, selling MSFT lot 3 requires selling lot 2 first:
+        # - lot 2+3 (15 units): 2,000 USD = 180,000 INR short-term -> saves 56,160 INR (31.2%)
+        # - lot 2 alone (10 units): 1,000 USD = 90,000 INR short-term -> saves 28,080 INR (31.2%)
+        # - AAPL lot 1 (10 units): 1,000 USD = 90,000 INR long-term -> saves 11,700 INR (13.0%)
+        assert [c.quantity for c in candidates] == [Decimal("15"), Decimal("10"), Decimal("10")]
         assert [c.tax_saved_inr for c in candidates] == [
-            Decimal("28080.00"),
+            Decimal("56160.00"),
             Decimal("28080.00"),
             Decimal("11700.00"),
         ]
         assert [c.tax_saved_native for c in candidates] == [
-            Decimal("312.00"),
+            Decimal("624.00"),
             Decimal("312.00"),
             Decimal("130.00"),
         ]
         assert candidates[0].rate_pct == Decimal("0.3120")
         assert candidates[2].rate_pct == Decimal("0.1300")
-        assert candidates[0].reason.startswith("Short-term loss of 1000.00")
-        assert "saves ₹28,080.00 this year" in candidates[0].reason
+        assert candidates[0].reason.startswith("Net short-term loss of 2000.00 across 2 FIFO lots")
+        assert "saves ₹56,160.00 this year" in candidates[0].reason
+        assert candidates[1].reason.startswith("Short-term loss of 1000.00")
         assert candidates[2].reason.startswith("Long-term loss of 1000.00")
 
     def test_profitable_lots_are_excluded(self):

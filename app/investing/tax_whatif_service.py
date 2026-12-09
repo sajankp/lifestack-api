@@ -747,7 +747,30 @@ class TaxWhatIfService:
         """Harvest, wait-for-long-term and use-the-exemption, from ONE year position."""
         pos = await self._position(workspace_id, timezone_name, now)
         harvest = self._harvest_from(pos, stcg_rate_percent=None)
-        rows = [r for r in harvest.rows if (r.candidate.saves_now_inr or Decimal("0")) > 0]
+        best_by_holding: dict[int, HarvestRow] = {}
+        for row in harvest.rows:
+            saves = row.candidate.saves_now_inr or Decimal("0")
+            if saves <= 0:
+                continue
+            existing = best_by_holding.get(row.candidate.holding_id)
+            if existing is None:
+                best_by_holding[row.candidate.holding_id] = row
+                continue
+            existing_saves = existing.candidate.saves_now_inr or Decimal("0")
+            if saves > existing_saves or (
+                saves == existing_saves
+                and (row.candidate.quantity, row.fifo_position)
+                < (existing.candidate.quantity, existing.fifo_position)
+            ):
+                best_by_holding[row.candidate.holding_id] = row
+        rows = sorted(
+            best_by_holding.values(),
+            key=lambda r: (
+                -(r.candidate.saves_now_inr or Decimal("0")),
+                -(r.candidate.loss_inr or Decimal("0")),
+                r.candidate.symbol,
+            ),
+        )
 
         priced = [
             c for c in pos.contexts if c.snapshot.lots and c.snapshot.holding_id in pos.prices
@@ -917,12 +940,13 @@ class TaxWhatIfService:
             baseline_available=baseline_ok,
         )
 
-        # Positions: the lot's FIFO rank within its holding.
+        # Positions: the ending lot's FIFO rank within its holding.
         position: dict[tuple[int, int | None], int] = {}
         acquired_on: dict[tuple[int, int | None], date] = {}
         for snap in eligible:
             for index, lot in enumerate(
-                sorted(snap.lots, key=lambda x: (x.acquired_at, x.lot_id or 0)), start=1
+                sorted(snap.lots, key=lambda x: (x.acquired_at, x.lot_id is None, x.lot_id or 0)),
+                start=1,
             ):
                 position[(snap.holding_id, lot.lot_id)] = index
                 acquired_on[(snap.holding_id, lot.lot_id)] = lot.acquired_at.astimezone(tz).date()

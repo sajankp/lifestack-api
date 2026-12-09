@@ -204,3 +204,91 @@ def test_profitable_lots_and_unpriced_holdings_are_still_excluded():
 
 def test_the_regime_helpers_the_tests_rely_on_exist():
     assert FOREIGN_REGIME.key == RegimeType.foreign
+
+
+def test_fifo_later_loss_lot_behind_gains_excluded_when_overall_is_gain():
+    # Lots 1 & 2 are in profit (+500, +300); lot 3 is at a loss (-500). Overall = +300 gain.
+    h = holding(
+        lots=(
+            lot(1, "10", "50", "2026-01-15T00:00:00+00:00"),
+            lot(2, "10", "70", "2026-02-15T00:00:00+00:00"),
+            lot(3, "10", "150", "2026-03-15T00:00:00+00:00"),
+        )
+    )
+    assert run([h], {1: D("100")}, gains={FOR_ST: D("100000")}) == []
+
+
+def test_fifo_later_loss_lot_behind_gains_excluded_when_overall_is_breakeven():
+    h = holding(
+        lots=(
+            lot(1, "10", "50", "2026-01-15T00:00:00+00:00"),
+            lot(2, "10", "50", "2026-02-15T00:00:00+00:00"),
+            lot(3, "10", "200", "2026-03-15T00:00:00+00:00"),
+        )
+    )
+    assert run([h], {1: D("100")}, gains={FOR_ST: D("100000")}) == []
+
+
+def test_fifo_later_loss_lot_behind_gains_suggested_as_all_lots_when_overall_is_loss():
+    # At price 100: lot 1 (+100), lot 2 (+100), lot 3 (-500) -> net loss 300 USD across 30 units.
+    h = holding(
+        lots=(
+            lot(1, "10", "90", "2026-01-15T00:00:00+00:00"),
+            lot(2, "10", "90", "2026-02-15T00:00:00+00:00"),
+            lot(3, "10", "150", "2026-03-15T00:00:00+00:00"),
+        )
+    )
+    [c] = run([h], {1: D("100")}, gains={FOR_ST: D("100000")})
+    assert c.quantity == D("30")
+    assert c.lot_id == 3
+    assert c.unrealised_loss_native == D("300.00")
+    # 300 USD x 90 = 27,000 INR net short-term loss at 31.2% = 8,424.00 INR.
+    assert c.saves_now_inr == D("8424.00")
+    assert c.adds_to_carry_forward_inr == D("0.00")
+    assert "3 FIFO lots" in c.reason
+
+
+def test_fifo_mixed_term_prefix_prices_each_lots_term_bucket():
+    # Lot 1 is long-term (+100 USD = +9,000 INR); lot 2 is short-term (-300 USD = -27,000 INR).
+    # Net loss = 200 USD (18,000 INR), but bucket impact is +9,000 FOR_LT and -27,000 FOR_ST.
+    h = holding(
+        lots=(
+            lot(1, "10", "90", "2022-01-15T00:00:00+00:00"),
+            lot(2, "10", "130", "2026-01-15T00:00:00+00:00"),
+        )
+    )
+    gains = {FOR_ST: D("50000")}
+    [c] = run([h], {1: D("100")}, gains=gains)
+    before = tax_from_buckets(gains, PROFILE).total_tax_inr
+    after = tax_from_buckets(
+        {FOR_ST: D("50000") - D("27000"), FOR_LT: D("9000")},
+        PROFILE,
+    ).total_tax_inr
+    assert c.quantity == D("20")
+    assert c.unrealised_loss_native == D("200.00")
+    assert c.saves_now_inr == (before - after).quantize(D("0.01"))
+    assert c.saves_now_inr == D("7254.00")
+
+
+def test_fifo_winning_lot_after_losing_lot_is_not_suggested():
+    h = holding(
+        lots=(
+            lot(1, "10", "150", "2026-01-15T00:00:00+00:00"),
+            lot(2, "10", "90", "2026-02-15T00:00:00+00:00"),
+        )
+    )
+    [c] = run([h], {1: D("100")}, gains={FOR_ST: D("100000")})
+    assert c.lot_id == 1
+    assert c.quantity == D("10")
+    assert c.unrealised_loss_native == D("500.00")
+
+
+def test_fifo_unsorted_input_lots_still_respect_acquisition_order():
+    # Newer loss lot passed before older gain lot; FIFO must still require selling older lot first.
+    h = holding(
+        lots=(
+            lot(2, "10", "150", "2026-02-15T00:00:00+00:00"),
+            lot(1, "10", "40", "2026-01-15T00:00:00+00:00"),
+        )
+    )
+    assert run([h], {1: D("100")}, gains={FOR_ST: D("100000")}) == []
