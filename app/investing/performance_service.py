@@ -10,6 +10,8 @@ _fetch_stock_price", ...)`` in existing tests keeps working unchanged.
 """
 
 import asyncio
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -31,7 +33,7 @@ from app.core.currency import (
     fx_rates_used as _fx_rates_used,
 )
 from app.core.exceptions import NotFoundError, ValidationError
-from app.finance.models import FxRate, TransferModule
+from app.finance.models import Account, FxRate, TransferModule
 from app.finance.repository import (
     AccountRepository,
     CapitalTransferRepository,
@@ -39,7 +41,14 @@ from app.finance.repository import (
     FxRateRepository,
 )
 from app.investing import service as core_service
-from app.investing.models import Company, Dividend, Instrument, InstrumentType, PortfolioSnapshot
+from app.investing.models import (
+    CashBalance,
+    Company,
+    Dividend,
+    Instrument,
+    InstrumentType,
+    PortfolioSnapshot,
+)
 from app.investing.repository import (
     CashBalanceRepository,
     HoldingPriceRepository,
@@ -97,7 +106,7 @@ class PerformanceService:
         self.analytics_service = analytics_service
 
     async def refresh_workspace_prices(self, workspace_id: int) -> dict[str, Decimal]:
-        holdings, _ = await self.holding_repo.get_all(workspace_id, limit=10000, offset=0)
+        holdings = await self.holding_repo.get_all_rows(workspace_id, limit=10000, offset=0)
         if not holdings:
             return {}
 
@@ -232,7 +241,7 @@ class PerformanceService:
         return None
 
     async def submit_prices(self, workspace_id: int, payload: HoldingPriceBulkCreate) -> None:
-        holdings, _ = await self.holding_repo.get_all(workspace_id, limit=10000, offset=0)
+        holdings = await self.holding_repo.get_all_rows(workspace_id, limit=10000, offset=0)
         by_public = {h.public_id: h for h in holdings}
         prices_to_upsert: list[tuple[int, object]] = []
         for item in payload.prices:
@@ -250,7 +259,7 @@ class PerformanceService:
             await self.snapshot_repo.delete_for_date(workspace_id, payload.price_date)
 
     async def create_snapshot(self, workspace_id: int, snapshot_date: date) -> None:
-        holdings, _ = await self.holding_repo.get_all(workspace_id, limit=10000, offset=0)
+        holdings = await self.holding_repo.get_all_rows(workspace_id, limit=10000, offset=0)
         as_of_datetime = datetime.combine(snapshot_date, datetime.max.time(), UTC)
         cash_balances = await self.cash_repo.get_latest_per_account_currency(
             workspace_id, as_of=as_of_datetime
@@ -262,7 +271,7 @@ class PerformanceService:
         if self.account_repo is None:
             raise ValidationError(detail="Account repository is required for performance snapshots")
         if cash_balances:
-            accounts, _ = await self.account_repo.list_workspace_accounts(
+            accounts = await self.account_repo.list_workspace_account_rows(
                 workspace_id, limit=10000, offset=0
             )
             brokerage_ids = {a.id for a in accounts if a.account_type == "brokerage"}
@@ -379,7 +388,7 @@ class PerformanceService:
             snapshot = await self.snapshot_repo.latest(workspace_id)
         if snapshot is None:
             raise ValidationError(detail="Failed to generate portfolio snapshot")
-        holdings, _ = await self.holding_repo.get_all(workspace_id, limit=10000, offset=0)
+        holdings = await self.holding_repo.get_all_rows(workspace_id, limit=10000, offset=0)
         holding_ids = [holding.id for holding in holdings if holding.id is not None]
         latest_prices = await self.holding_price_repo.latest_prices_on_or_before_bulk(
             workspace_id, holding_ids, snapshot.snapshot_date
@@ -649,7 +658,7 @@ class PerformanceService:
         lookthrough: bool = False,
     ) -> PortfolioAllocationResponse:
         today = as_of or datetime.now(UTC).date()
-        holdings, _ = await self.holding_repo.get_all(workspace_id, limit=10000, offset=0)
+        holdings = await self.holding_repo.get_all_rows(workspace_id, limit=10000, offset=0)
         open_holdings = [h for h in holdings if h.quantity != 0]
 
         cash_as_of = (
@@ -661,7 +670,7 @@ class PerformanceService:
             workspace_id, as_of=cash_as_of
         )
         if self.account_repo is not None:
-            accounts, _ = await self.account_repo.list_workspace_accounts(
+            accounts = await self.account_repo.list_workspace_account_rows(
                 workspace_id, limit=10000, offset=0
             )
             brokerage_ids = {a.id for a in accounts if a.account_type == "brokerage"}
@@ -954,19 +963,37 @@ async def _live_cash_total(
     account_repo: AccountRepository,
     fx_rate_repo: FxRateRepository | None,
     as_of: datetime | None = None,
+    *,
+    brokerage_account_ids: set[int] | None = None,
+    fx_lookup: dict[tuple[str, str], FxRate] | None = None,
+    fx_pairs: frozenset[tuple[str, str]] = frozenset(),
 ) -> Decimal | None:
     """Compute live, brokerage-filtered, FX-converted investing cash total.
 
     Returns Decimal(0) if no brokerage cash exists, or None if conversion is required
     but missing. (INV-1)
+
+    The optional keyword arguments let a caller that has already loaded these
+    rows pass them in, so the same accounts / FX rates are not fetched a second
+    time within one request (spec-118). When an argument is ``None`` the value
+    is fetched here, so every existing call site keeps working unchanged.
+
+    The cash balances are deliberately NOT shareable: this helper's ``as_of``
+    is load-bearing (the snapshot path passes a historical snapshot date, so
+    it needs the cash as of that day, not the latest row), while a caller that
+    read the cash for a breakdown read the latest row per account/currency.
+    Handing one to the other would change the reported total.
     """
     cash_balances = await cash_repo.get_latest_per_account_currency(workspace_id, as_of=as_of)
     if not cash_balances:
         return Decimal("0.00")
 
-    accounts, _ = await account_repo.list_workspace_accounts(workspace_id, limit=10000, offset=0)
-    brokerage_ids = {a.id for a in accounts if a.account_type == "brokerage"}
-    cash_balances = [c for c in cash_balances if c.account_id in brokerage_ids]
+    if brokerage_account_ids is None:
+        accounts = await account_repo.list_workspace_account_rows(
+            workspace_id, limit=10000, offset=0
+        )
+        brokerage_account_ids = {a.id for a in accounts if a.account_type == "brokerage"}
+    cash_balances = [c for c in cash_balances if c.account_id in brokerage_account_ids]
 
     if not cash_balances:
         return Decimal("0.00")
@@ -990,10 +1017,11 @@ async def _live_cash_total(
         return None
 
     required_pairs = _build_required_pairs(list(unique_currencies), reporting_currency)
-    fx_lookup = await fx_rate_repo.get_latest_rates_for_pairs(
-        list(required_pairs),
-        as_of=effective_display_as_of(as_of),
-    )
+    if fx_lookup is None or not required_pairs.issubset(fx_pairs):
+        fx_lookup = await fx_rate_repo.get_latest_rates_for_pairs(
+            list(required_pairs),
+            as_of=effective_display_as_of(as_of),
+        )
 
     converted_cash = Decimal("0")
     for cash in cash_balances:
@@ -1004,6 +1032,27 @@ async def _live_cash_total(
         converted_cash += converted_value
 
     return converted_cash
+
+
+@dataclass(frozen=True)
+class SummaryPrefetch:
+    """Rows a caller already loaded, so the summary need not fetch them again.
+
+    A caller that has already read the workspace's accounts, cash balances or
+    reporting currency passes them in here instead of letting the summary
+    issue the same queries a second time (spec-118).
+
+    When a ``SummaryPrefetch`` is supplied its fields are authoritative --
+    including ``reporting_currency=None``, which is a legitimate value (no
+    reporting currency configured). Passing ``None`` for the prefetch itself
+    means "fetch everything", which is the original behaviour.
+    """
+
+    accounts: Sequence[Account] | None = None
+    cash_balances: Sequence[CashBalance] | None = None
+    reporting_currency: str | None = None
+    fx_lookup: dict[tuple[str, str], FxRate] | None = None
+    fx_pairs: frozenset[tuple[str, str]] = frozenset()
 
 
 class InvestingSummaryService:
@@ -1025,19 +1074,62 @@ class InvestingSummaryService:
         self.snapshot_repo = snapshot_repo
         self.account_repo = account_repo
 
-    async def get_summary(self, workspace_id: int) -> InvestingSummaryResponse:
-        holdings, _ = await self.holding_repo.get_all(workspace_id, limit=10000, offset=0)
-        cash_balances = await self.cash_repo.get_latest_per_account_currency(workspace_id)
+    async def _resolve_fx_lookup(
+        self,
+        required_pairs: set[tuple[str, str]],
+        as_of: datetime,
+        prefetch: SummaryPrefetch | None,
+    ) -> tuple[dict[tuple[str, str], FxRate], frozenset[tuple[str, str]]]:
+        """Return the FX lookup for *required_pairs*, reusing a prefetched one when safe.
+
+        A prefetched lookup may only be reused when the query it came from
+        covered **every** requested pair. The resolver picks the direct pair,
+        then the inverse, then the cross via USD, so a lookup fetched for a
+        narrower pair set could resolve to the cross rate where a fresh fetch
+        would have found the direct one. Requiring the requested pair set --
+        not merely the pairs that happen to have rows -- keeps the resolution
+        order, and therefore the number, identical. spec-118.
+        """
+        if (
+            prefetch is not None
+            and prefetch.fx_lookup is not None
+            and required_pairs.issubset(prefetch.fx_pairs)
+        ):
+            return prefetch.fx_lookup, prefetch.fx_pairs
+        assert self.fx_rate_repo is not None
+        lookup = await self.fx_rate_repo.get_latest_rates_for_pairs(
+            list(required_pairs), as_of=as_of
+        )
+        return lookup, frozenset(required_pairs)
+
+    async def get_summary(
+        self, workspace_id: int, prefetch: SummaryPrefetch | None = None
+    ) -> InvestingSummaryResponse:
+        holdings = await self.holding_repo.get_all_rows(workspace_id, limit=10000, offset=0)
+        if prefetch is not None and prefetch.cash_balances is not None:
+            cash_balances = list(prefetch.cash_balances)
+        else:
+            cash_balances = await self.cash_repo.get_latest_per_account_currency(workspace_id)
         # Cash balances are legitimately added to any account type (reconciliation
         # snapshots on bank/wallet accounts), but only brokerage cash belongs in
         # the investing total -- otherwise a wallet account with both ledger
         # activity (spending_total) and a manual cash-balance snapshot gets
         # double-counted in net worth (spec-050).
-        if self.account_repo is not None:
-            accounts, _ = await self.account_repo.list_workspace_accounts(
+        #
+        # ``brokerage_ids`` is None when there is no account repository at all:
+        # in that case cash is NOT narrowed (the pre-existing behaviour). An
+        # empty set means "there are accounts but none is a brokerage account",
+        # which narrows the cash to nothing -- a different case, and one that
+        # must keep filtering.
+        brokerage_ids: set[int] | None = None
+        if prefetch is not None and prefetch.accounts is not None:
+            brokerage_ids = {a.id for a in prefetch.accounts if a.account_type == "brokerage"}
+        elif self.account_repo is not None:
+            accounts = await self.account_repo.list_workspace_account_rows(
                 workspace_id, limit=10000, offset=0
             )
             brokerage_ids = {a.id for a in accounts if a.account_type == "brokerage"}
+        if brokerage_ids is not None:
             cash_balances = [c for c in cash_balances if c.account_id in brokerage_ids]
 
         today = datetime.now(UTC).date()
@@ -1077,7 +1169,9 @@ class InvestingSummaryService:
 
         used_currencies = sorted(breakdown.keys())
         reporting_currency: str | None = None
-        if self.finance_setting_repo is not None:
+        if prefetch is not None:
+            reporting_currency = prefetch.reporting_currency
+        elif self.finance_setting_repo is not None:
             settings = await self.finance_setting_repo.get_by_workspace(workspace_id)
             if settings and settings.reporting_currency_code:
                 reporting_currency = settings.reporting_currency_code.upper()
@@ -1114,6 +1208,7 @@ class InvestingSummaryService:
                     account_repo=self.account_repo,
                     fx_rate_repo=self.fx_rate_repo,
                     as_of=datetime.combine(today, datetime.max.time(), UTC),
+                    brokerage_account_ids=brokerage_ids,
                 )
                 if live_cash is None:
                     live_cash = Decimal("0")
@@ -1165,8 +1260,8 @@ class InvestingSummaryService:
 
             valuation_as_of = effective_display_as_of()
             required_pairs = _build_required_pairs(used_currencies, reporting_currency)
-            fx_lookup = await self.fx_rate_repo.get_latest_rates_for_pairs(
-                list(required_pairs), as_of=valuation_as_of
+            fx_lookup, fx_pairs = await self._resolve_fx_lookup(
+                required_pairs, valuation_as_of, prefetch
             )
 
             converted_portfolio = Decimal("0")
@@ -1198,6 +1293,9 @@ class InvestingSummaryService:
                 account_repo=self.account_repo,
                 fx_rate_repo=self.fx_rate_repo,
                 as_of=datetime.combine(today, datetime.max.time(), UTC),
+                brokerage_account_ids=brokerage_ids,
+                fx_lookup=fx_lookup,
+                fx_pairs=fx_pairs,
             )
             if live_cash is None:
                 return InvestingSummaryResponse(
@@ -1245,6 +1343,7 @@ class InvestingSummaryService:
             account_repo=self.account_repo,
             fx_rate_repo=self.fx_rate_repo,
             as_of=datetime.combine(today, datetime.max.time(), UTC),
+            brokerage_account_ids=brokerage_ids,
         )
         if live_cash is None:
             live_cash = Decimal("0")
