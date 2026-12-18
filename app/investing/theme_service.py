@@ -362,7 +362,7 @@ class ThemeExposureService:
     # -- valuation ---------------------------------------------------------
 
     async def _load_portfolio(self, workspace_id: int, as_of: date) -> _Portfolio:
-        holdings, _ = await self.holding_repo.get_all(
+        holdings = await self.holding_repo.get_all_rows(
             workspace_id, limit=None, quantity_state="nonzero"
         )
         warnings: list[str] = []

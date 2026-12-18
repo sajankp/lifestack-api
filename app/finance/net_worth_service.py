@@ -21,7 +21,7 @@ from app.finance.schemas import (
     NetWorthHistoryImportResult,
     NetWorthHistoryRejectedRow,
 )
-from app.investing.performance_service import InvestingSummaryService
+from app.investing.performance_service import InvestingSummaryService, SummaryPrefetch
 from app.investing.repository import CashBalanceRepository
 
 
@@ -82,7 +82,7 @@ class NetWorthService:
         PortfolioSnapshot existing, which is only created on-demand and would
         otherwise cause the job to silently skip most workspaces.
         """
-        accounts, _ = await self.account_service.list_accounts(workspace_id, limit=10000, offset=0)
+        accounts = await self.account_service.list_account_rows(workspace_id, limit=10000, offset=0)
 
         # Get reporting currency from workspace settings
         ws_settings = await self.setting_repo.get_by_workspace(workspace_id)
@@ -98,11 +98,8 @@ class NetWorthService:
 
         # Per-(brokerage account, currency) investing cash for the breakdown table
         brokerage_by_id = {a.id: a for a in accounts if a.account_type == "brokerage"}
-        cash_rows = [
-            c
-            for c in await self.cash_balance_repo.get_latest_per_account_currency(workspace_id)
-            if c.account_id in brokerage_by_id
-        ]
+        all_cash_rows = await self.cash_balance_repo.get_latest_per_account_currency(workspace_id)
+        cash_rows = [c for c in all_cash_rows if c.account_id in brokerage_by_id]
 
         # Build FX lookup covering both spending and investing cash currencies
         # -> reporting.
@@ -112,7 +109,8 @@ class NetWorthService:
         # be converted via USD. Requesting only the direct/inverse pairs left
         # the cross leg unreachable, which made this path report balances as
         # unconvertible while the investing summary converted them.
-        fx_lookup = {}
+        fx_lookup: dict[tuple[str, str], FxRate] = {}
+        fx_pairs: frozenset[tuple[str, str]] = frozenset()
         if reporting_currency:
             currencies = {b["currency_code"].upper() for b in raw_balances} | {
                 c.currency.upper() for c in cash_rows
@@ -123,6 +121,7 @@ class NetWorthService:
                 fx_lookup = await self.fx_rate_repo.get_latest_rates_for_pairs(
                     pairs, as_of=effective_display_as_of()
                 )
+                fx_pairs = frozenset(pairs)
 
         # Assemble spending account list and total
         spending_accounts = []
@@ -156,8 +155,20 @@ class NetWorthService:
                 "balance_in_reporting_currency": balance_in_rc,
             })
 
-        # Get investing totals (already FX-converted to reporting currency by summary service)
-        investing_summary = await self.summary_service.get_summary(workspace_id)
+        # Get investing totals (already FX-converted to reporting currency by summary service).
+        # The accounts, cash balances and reporting currency were already read
+        # above, so they are handed over instead of being fetched a second
+        # time by the summary (spec-118).
+        investing_summary = await self.summary_service.get_summary(
+            workspace_id,
+            prefetch=SummaryPrefetch(
+                accounts=accounts,
+                cash_balances=all_cash_rows,
+                reporting_currency=reporting_currency,
+                fx_lookup=fx_lookup,
+                fx_pairs=fx_pairs,
+            ),
+        )
         investing_cash = investing_summary.cash_total
         holdings_value = investing_summary.portfolio_value
         effective_reporting = reporting_currency or investing_summary.reporting_currency

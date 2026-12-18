@@ -28,7 +28,7 @@ async def _load_workspace_reference_data(
     user = await session.get(User, user_id)
     categories, _ = await CategoryRepository(session).get_all(workspace_id, limit=50, offset=0)
     spending_tags, _ = await TagRepository(session).get_all(workspace_id, limit=50, offset=0)
-    accounts, _ = await AccountRepository(session).list_workspace_accounts(
+    accounts = await AccountRepository(session).list_workspace_account_rows(
         workspace_id, limit=20, offset=0
     )
     setting = await FinanceSettingRepository(session).get_by_workspace(workspace_id)

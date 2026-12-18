@@ -109,9 +109,9 @@ def _summary_service() -> tuple[
 
 
 def _mock_get_all(session_mock: MagicMock, holdings: list) -> None:
-    session_mock.holding_repo.get_all = MagicMock(return_value=(holdings, len(holdings)))
+    session_mock.holding_repo.get_all_rows = MagicMock(return_value=holdings)
     session_mock.cash_repo.get_latest_per_account_currency = MagicMock(return_value=[])
-    session_mock.account_repo.list_workspace_accounts = MagicMock(return_value=([], 0))
+    session_mock.account_repo.list_workspace_account_rows = MagicMock(return_value=[])
     session_mock.holding_price_repo.latest_prices_on_or_before_bulk = MagicMock(return_value={})
     session_mock.snapshot_repo.latest_before = MagicMock(return_value=None)
 
@@ -134,9 +134,9 @@ async def test_zero_quantity_holding_without_price_does_not_trigger_fallback() -
     holdings = [
         SimpleNamespace(id=1, quantity=Decimal("0"), avg_cost=Decimal("50"), currency="INR")
     ]
-    holding_repo.get_all = AsyncMock(return_value=(holdings, 1))
+    holding_repo.get_all_rows = AsyncMock(return_value=holdings)
     cash_repo.get_latest_per_account_currency = AsyncMock(return_value=[])
-    account_repo.list_workspace_accounts = AsyncMock(return_value=([], 0))
+    account_repo.list_workspace_account_rows = AsyncMock(return_value=[])
     holding_price_repo.latest_prices_on_or_before_bulk = AsyncMock(return_value={})
     snapshot_repo.latest_before = AsyncMock(return_value=None)
 
@@ -164,9 +164,9 @@ async def test_open_holding_without_price_triggers_fallback() -> None:
     holdings = [
         SimpleNamespace(id=1, quantity=Decimal("10"), avg_cost=Decimal("50"), currency="INR")
     ]
-    holding_repo.get_all = AsyncMock(return_value=(holdings, 1))
+    holding_repo.get_all_rows = AsyncMock(return_value=holdings)
     cash_repo.get_latest_per_account_currency = AsyncMock(return_value=[])
-    account_repo.list_workspace_accounts = AsyncMock(return_value=([], 0))
+    account_repo.list_workspace_account_rows = AsyncMock(return_value=[])
     holding_price_repo.latest_prices_on_or_before_bulk = AsyncMock(return_value={})
     snapshot_repo.latest_before = AsyncMock(return_value=None)
 

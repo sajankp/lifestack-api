@@ -59,7 +59,7 @@ async def _fetch_workspace_context(workspace_id: int) -> str:
             workspace_id, limit=_MAX_INJECTED_CATEGORIES, offset=0
         )
         tags, _ = await tag_repo.get_all(workspace_id, limit=_MAX_INJECTED_TAGS, offset=0)
-        accounts, _ = await account_repo.list_workspace_accounts(
+        accounts = await account_repo.list_workspace_account_rows(
             workspace_id, limit=_MAX_INJECTED_ACCOUNTS, offset=0
         )
         medications = await medication_repo.get_active(workspace_id)

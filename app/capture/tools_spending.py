@@ -52,7 +52,7 @@ class SpendingToolsMixin:
         returns a structured `needs_account` error so the agent asks one short
         question instead of failing on the exact name.
         """
-        accounts, _ = await self.account_repo.list_workspace_accounts(
+        accounts = await self.account_repo.list_workspace_account_rows(
             self.workspace_id, limit=200, offset=0
         )
         candidates = [
@@ -1046,7 +1046,7 @@ class SpendingToolsMixin:
                 }
             category_public_id = category.public_id
 
-        accounts, _ = await self.account_repo.list_workspace_accounts(
+        accounts = await self.account_repo.list_workspace_account_rows(
             self.workspace_id, limit=200, offset=0
         )
         account_names = {account.public_id: account.name for account in accounts}
@@ -1236,7 +1236,7 @@ class SpendingToolsMixin:
                 }
             category_public_id = category.public_id
 
-        accounts, _ = await self.account_repo.list_workspace_accounts(
+        accounts = await self.account_repo.list_workspace_account_rows(
             self.workspace_id, limit=200, offset=0
         )
         account_names = {account.public_id: account.name for account in accounts}

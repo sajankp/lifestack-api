@@ -485,7 +485,7 @@ class HoldingReconciliationService:
         quantity_tolerance: Decimal = DEFAULT_QUANTITY_TOLERANCE,
         cost_tolerance_pct: Decimal = DEFAULT_COST_TOLERANCE_PCT,
     ) -> dict[str, Any]:
-        accounts, _ = await self.account_repo.list_workspace_accounts(
+        accounts = await self.account_repo.list_workspace_account_rows(
             workspace_id, limit=10000, offset=0
         )
         account_by_public = {a.public_id: a for a in accounts if a.id is not None}
@@ -509,7 +509,7 @@ class HoldingReconciliationService:
                     f"row {ext.indexes[0]}: account_id differs from the account_id filter."
                 )
 
-        holdings, _ = await self.holding_repo.get_all(
+        holdings = await self.holding_repo.get_all_rows(
             workspace_id,
             limit=None,
             offset=0,

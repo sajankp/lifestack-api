@@ -295,7 +295,7 @@ class ExposureAnalyticsService:
     async def exposure(
         self, workspace_id: int, as_of: date, *, apply_display_threshold: bool = True
     ) -> ExposureAnalyticsResponse:
-        holdings, _ = await self.holding_repo.get_all(workspace_id, limit=10000, offset=0)
+        holdings = await self.holding_repo.get_all_rows(workspace_id, limit=10000, offset=0)
         # Fully-sold (closed) positions carry zero quantity and therefore zero
         # current exposure no matter what — including them below only produces
         # noise (spurious FX/instrument/constituent warnings for a position
@@ -627,7 +627,7 @@ class ExposureAnalyticsService:
         total value and to 100.00 including the ``Other / not itemised``
         bucket.
         """
-        holdings, _ = await self.holding_repo.get_all(workspace_id, limit=10000, offset=0)
+        holdings = await self.holding_repo.get_all_rows(workspace_id, limit=10000, offset=0)
         holdings = [h for h in holdings if h.quantity != 0]
 
         # Valuation (price, FX, reporting currency, exclusions) belongs to the

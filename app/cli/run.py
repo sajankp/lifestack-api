@@ -90,7 +90,7 @@ async def recompute_holding_costs_job(workspace_id: int | None = None) -> None:
         )
 
         # get_all returns (rows, total_count) — the second element is dropped.
-        holdings, _ = await holding_repo.get_all(workspace_id, limit=10000, offset=0)
+        holdings = await holding_repo.get_all_rows(workspace_id, limit=10000, offset=0)
 
         updated = 0
         skipped = 0

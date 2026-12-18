@@ -68,8 +68,8 @@ def _service(
     queries = {"constituents": 0, "companies": 0, "instruments": 0}
 
     class Holdings:
-        async def get_all(self, workspace_id, limit=None, offset=0, quantity_state=None):
-            return holdings, len(holdings)
+        async def get_all_rows(self, workspace_id, limit=None, offset=0, quantity_state=None):
+            return holdings
 
     class Instruments:
         async def get_by_ids(self, ids):

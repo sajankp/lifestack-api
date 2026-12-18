@@ -157,7 +157,7 @@ async def bhavcopy_price_feed_job() -> None:
 
     async def _process_workspace(session: AsyncSession, workspace: Workspace) -> None:
         holding_repo = HoldingRepository(session)
-        holdings, _ = await holding_repo.get_all(workspace.id, limit=10000, offset=0)
+        holdings = await holding_repo.get_all_rows(workspace.id, limit=10000, offset=0)
         if not holdings:
             return
 
