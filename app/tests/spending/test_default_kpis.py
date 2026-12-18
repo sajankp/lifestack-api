@@ -38,7 +38,7 @@ def _service(accounts, existing_kpis=()):
     repo.create = AsyncMock(side_effect=lambda k: k)
 
     account_repo = MagicMock()
-    account_repo.list_workspace_accounts = AsyncMock(return_value=(accounts, len(accounts)))
+    account_repo.list_workspace_account_rows = AsyncMock(return_value=list(accounts))
 
     return KpiService(
         kpi_repo=repo,

@@ -75,7 +75,7 @@ async def test_refresh_workspace_prices_does_not_access_session_concurrently() -
     }
 
     holding_repo = MagicMock()
-    holding_repo.get_all = AsyncMock(return_value=(holdings, 2))
+    holding_repo.get_all_rows = AsyncMock(return_value=holdings)
 
     cash_repo = MagicMock()
 

@@ -60,7 +60,7 @@ async def test_allocation_breakdown_calculation():
         avg_cost=Decimal("400.00"),
         currency="USD",
     )
-    holding_repo.get_all = AsyncMock(return_value=([h1, h2], 2))
+    holding_repo.get_all_rows = AsyncMock(return_value=[h1, h2])
 
     # Cash balance
     cash_balance = MagicMock()
@@ -73,7 +73,7 @@ async def test_allocation_breakdown_calculation():
     brokerage_acct = MagicMock()
     brokerage_acct.id = 10
     brokerage_acct.account_type = "brokerage"
-    account_repo.list_workspace_accounts = AsyncMock(return_value=([brokerage_acct], 1))
+    account_repo.list_workspace_account_rows = AsyncMock(return_value=[brokerage_acct])
 
     # Holding prices: AAPL = 200 (10 * 200 = 2000), VOO = 450 (5 * 450 = 2250)
     p1 = MagicMock()
@@ -269,7 +269,7 @@ async def test_constituent_quarterly_staleness_threshold():
         avg_cost=Decimal("400.00"),
         currency="USD",
     )
-    holding_repo.get_all = AsyncMock(return_value=([h], 1))
+    holding_repo.get_all_rows = AsyncMock(return_value=[h])
 
     inst = Instrument(
         id=101,
@@ -335,7 +335,7 @@ async def test_allocation_breakdown_multicurrency_defaults_to_inr_and_filters_ca
         currency="USD",
         is_active=True,
     )
-    account_repo.list_workspace_accounts = AsyncMock(return_value=([account], 1))
+    account_repo.list_workspace_account_rows = AsyncMock(return_value=[account])
 
     h_usd = Holding(
         id=1,
@@ -359,7 +359,7 @@ async def test_allocation_breakdown_multicurrency_defaults_to_inr_and_filters_ca
         avg_cost=Decimal("100"),
         currency="GBP",
     )
-    holding_repo.get_all = AsyncMock(return_value=([h_usd, h_gbp], 2))
+    holding_repo.get_all_rows = AsyncMock(return_value=[h_usd, h_gbp])
     cash_repo.get_latest_per_account_currency = AsyncMock(return_value=[])
 
     p1 = MagicMock()
@@ -431,7 +431,7 @@ async def test_exposure_analytics_single_snapshot_scales_weights_and_excludes_pl
         avg_cost=Decimal("100.00"),
         currency="USD",
     )
-    holding_repo.get_all = AsyncMock(return_value=([h], 1))
+    holding_repo.get_all_rows = AsyncMock(return_value=[h])
     price_repo = MagicMock()
     price = MagicMock()
     price.unit_price = Decimal("100.00")
