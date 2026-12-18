@@ -1,8 +1,17 @@
 # spec-118 — Cut duplicate workspace reads in the hot read paths
 
-**Status:** Draft for approval
+**Status:** Implemented
 **Date:** 2026-12-17
 **Scope:** `lifestack-api` (backend only)
+
+> **Note on the original brief.** The first pass at this work was triggered by a
+> Grafana reading that showed 45 slow queries/hour and 8-27 s p95 on the financial
+> routes. That reading was **wrong**: the Prometheus window straddled the API
+> container restart at the 16:45 UTC cutover, and `increase()` extrapolates across
+> a counter reset. On a clean post-restart window the homelab shows **zero slow
+> queries and zero 5xx** -- the move to 16 GB fixed the memory bottleneck. The
+> remaining problem was always the duplicate fetching measured here, which the
+> move did not touch because it was never memory-bound.
 
 ## Problem
 
@@ -206,9 +215,11 @@ value-equality test in acceptance criterion 3.
 
 ## Implementation order
 
-1. Fix 3 (the `count(*)` removal) — smallest, independent, immediately measurable.
-2. Fix 1 (`_live_cash_total` pre-fetched inputs).
-3. Fix 2 (net-worth reuses the summary's data).
-
 Each on its own commit, each with its own RED test, on one `fix/` branch, so any single
-step can be reverted alone.
+step can be reverted alone:
+
+| Commit | Change |
+|---|---|
+| `fbf9191` | spec + the RED statement-count tests |
+| `60bf726` | Fix 3 — the `count(*)` removal |
+| `395246d` | Fix 1 + Fix 2 — the prefetch bundle and `_live_cash_total` inputs |
