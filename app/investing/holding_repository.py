@@ -18,20 +18,17 @@ from app.investing.models import (
 
 
 class HoldingRepository(BaseRepository[Holding]):
-    async def get_all(
-        self,
+    @staticmethod
+    def _filtered_query(
         workspace_id: int,
-        limit: int | None = DEFAULT_LIMIT,
-        offset: int = 0,
         *,
         quantity_state: str = "all",
         symbol: str | None = None,
         account_id: int | None = None,
         currency: str | None = None,
         instrument_type: str | None = None,
-        sort_by: str = "created_at",
-        sort_direction: str = "desc",
-    ) -> tuple[Sequence[Holding], int]:
+    ):
+        """Build the filtered holdings SELECT shared by the counted and row-only reads."""
         base = select(Holding).where(Holding.workspace_id == workspace_id)
         if quantity_state == "nonzero":
             base = base.where(Holding.quantity != 0)
@@ -51,7 +48,10 @@ class HoldingRepository(BaseRepository[Holding]):
                     select(Instrument.id).where(Instrument.instrument_type == instrument_type)
                 )
             )
+        return base
 
+    @staticmethod
+    def _order_by(sort_by: str, sort_direction: str):
         sort_columns = {
             "symbol": Holding.symbol,
             "quantity": Holding.quantity,
@@ -65,16 +65,75 @@ class HoldingRepository(BaseRepository[Holding]):
             )
         if sort_direction not in {"asc", "desc"}:
             raise ValueError("sort_direction must be either asc or desc")
+        sort_column = sort_columns[sort_by]
+        return sort_column.asc() if sort_direction == "asc" else sort_column.desc()
+
+    async def get_all(
+        self,
+        workspace_id: int,
+        limit: int | None = DEFAULT_LIMIT,
+        offset: int = 0,
+        *,
+        quantity_state: str = "all",
+        symbol: str | None = None,
+        account_id: int | None = None,
+        currency: str | None = None,
+        instrument_type: str | None = None,
+        sort_by: str = "created_at",
+        sort_direction: str = "desc",
+    ) -> tuple[Sequence[Holding], int]:
+        base = self._filtered_query(
+            workspace_id,
+            quantity_state=quantity_state,
+            symbol=symbol,
+            account_id=account_id,
+            currency=currency,
+            instrument_type=instrument_type,
+        )
 
         total = (
             await self.session.execute(select(func.count()).select_from(base.subquery()))
         ).scalar_one()
-        sort_column = sort_columns[sort_by]
-        order_by = sort_column.asc() if sort_direction == "asc" else sort_column.desc()
+        order_by = self._order_by(sort_by, sort_direction)
         result = await self.session.execute(
             base.order_by(order_by, Holding.public_id.asc()).limit(limit).offset(offset)
         )
         return result.scalars().all(), total
+
+    async def get_all_rows(
+        self,
+        workspace_id: int,
+        limit: int | None = DEFAULT_LIMIT,
+        offset: int = 0,
+        *,
+        quantity_state: str = "all",
+        symbol: str | None = None,
+        account_id: int | None = None,
+        currency: str | None = None,
+        instrument_type: str | None = None,
+        sort_by: str = "created_at",
+        sort_direction: str = "desc",
+    ) -> Sequence[Holding]:
+        """Holding rows without the total count.
+
+        ``get_all`` always runs a ``count(*)`` sub-query for the paginated
+        router paths. Every internal caller discards the total
+        (``holdings, _ = await ...``), so for them that second round trip is
+        pure waste. spec-118.
+        """
+        base = self._filtered_query(
+            workspace_id,
+            quantity_state=quantity_state,
+            symbol=symbol,
+            account_id=account_id,
+            currency=currency,
+            instrument_type=instrument_type,
+        )
+        order_by = self._order_by(sort_by, sort_direction)
+        result = await self.session.execute(
+            base.order_by(order_by, Holding.public_id.asc()).limit(limit).offset(offset)
+        )
+        return result.scalars().all()
 
     async def get_by_public_id(self, workspace_id: int, public_id: UUID) -> Holding | None:
         result = await self.session.execute(

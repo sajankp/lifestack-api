@@ -100,7 +100,7 @@ class KpiService:
                 raise NotFoundError(detail="Account not found in this workspace")
             return account.default_currency_code
 
-        accounts, _ = await self.account_repo.list_workspace_accounts(
+        accounts = await self.account_repo.list_workspace_account_rows(
             workspace_id, limit=1000, offset=0
         )
         currencies = {a.default_currency_code for a in accounts if a.is_active}
@@ -305,7 +305,7 @@ class KpiService:
         if existing:
             return 0
 
-        accounts, _ = await self.account_repo.list_workspace_accounts(
+        accounts = await self.account_repo.list_workspace_account_rows(
             workspace_id, limit=1000, offset=0
         )
         active = [a for a in accounts if a.is_active]

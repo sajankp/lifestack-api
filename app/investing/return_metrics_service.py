@@ -174,7 +174,7 @@ class ReturnMetricsService:
         self, workspace_id: int
     ) -> tuple[list[_Position], dict[int, Decimal]]:
         orders, _ = await self.order_repo.list_by_workspace(workspace_id, limit=100000, offset=0)
-        holdings, _ = await self.holding_repo.get_all(workspace_id, limit=100000, offset=0)
+        holdings = await self.holding_repo.get_all_rows(workspace_id, limit=100000, offset=0)
         dividends, _ = await self.dividend_repo.list_by_workspace(
             workspace_id, limit=100000, offset=0
         )
@@ -293,7 +293,7 @@ class ReturnMetricsService:
         return self._position_rows(positions, account_by_id)
 
     async def _account_by_id(self, workspace_id: int) -> dict:
-        accounts, _ = await self.account_repo.list_workspace_accounts(
+        accounts = await self.account_repo.list_workspace_account_rows(
             workspace_id, limit=10000, offset=0
         )
         return {a.id: a for a in accounts if a.id is not None}

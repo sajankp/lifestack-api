@@ -394,7 +394,7 @@ async def process_workspace_recurring_transactions(
     # Pre-fetch once per workspace (not per recurrence) to avoid an N+1
     # query pattern in the loop below.
     account_repo = AccountRepository(session)
-    workspace_accounts, _ = await account_repo.list_workspace_accounts(
+    workspace_accounts = await account_repo.list_workspace_account_rows(
         workspace.id, limit=10000, offset=0
     )
     active_account_ids = {a.id for a in workspace_accounts if a.is_active}  # type: ignore[misc]

@@ -50,7 +50,7 @@ class ActivityFeedService:
         offset: int = 0,
     ) -> ActivityFeedResponse:
         # Load all workspace accounts into a dictionary
-        accounts_seq, _ = await self.account_repo.list_workspace_accounts(workspace_id, limit=200)
+        accounts_seq = await self.account_repo.list_workspace_account_rows(workspace_id, limit=200)
         account_map: dict[int, Account] = {a.id: a for a in accounts_seq if a.id is not None}
         public_id_map: dict[uuid.UUID, Account] = {
             a.public_id: a for a in accounts_seq if a.public_id is not None

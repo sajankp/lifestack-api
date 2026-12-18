@@ -57,7 +57,7 @@ class RecurringTransactionService:
         return {c.id: c.public_id for c in cats}
 
     async def _build_account_cache(self, workspace_id: int) -> dict[int, uuid.UUID]:
-        accounts, _ = await self.account_repo.list_workspace_accounts(
+        accounts = await self.account_repo.list_workspace_account_rows(
             workspace_id, limit=10000, offset=0
         )
         return {a.id: a.public_id for a in accounts}

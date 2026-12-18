@@ -32,7 +32,7 @@ class FinanceToolsMixin:
     async def _resolve_any_account(self, account_name: str) -> tuple[Account | None, dict | None]:
         """Resolve a spoken/written account reference against ALL active accounts in
         the workspace, including brokerage (used by transfer and dividend tools)."""
-        accounts, _ = await self.account_repo.list_workspace_accounts(
+        accounts = await self.account_repo.list_workspace_account_rows(
             self.workspace_id, limit=200, offset=0
         )
         candidates = [a for a in accounts if a.is_active]
@@ -126,7 +126,7 @@ class FinanceToolsMixin:
         card, not brokerage — investing cash is covered separately by
         `get_investing_summary`). Mirrors the net-worth dashboard's per-account
         projected balance (income - expenses + transfer_in - transfer_out)."""
-        accounts, _ = await self.account_repo.list_workspace_accounts(
+        accounts = await self.account_repo.list_workspace_account_rows(
             self.workspace_id, limit=1000, offset=0
         )
         active_accounts = [
@@ -152,7 +152,7 @@ class FinanceToolsMixin:
         ``investing_cash_balances`` snapshot per active brokerage account,
         with currency and as-of timestamp. Spending accounts (wallet/bank/
         card) are excluded — they are covered by ``get_account_balances``."""
-        accounts, _ = await self.account_repo.list_workspace_accounts(
+        accounts = await self.account_repo.list_workspace_account_rows(
             self.workspace_id, limit=1000, offset=0
         )
         brokerage_accounts = [

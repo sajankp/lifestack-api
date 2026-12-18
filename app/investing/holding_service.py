@@ -185,7 +185,7 @@ class HoldingService:
     async def _build_account_cache(self, workspace_id: int) -> dict[int, tuple[uuid.UUID, str]]:
         if self.account_repo is None:
             return {}
-        accounts, _ = await self.account_repo.list_workspace_accounts(
+        accounts = await self.account_repo.list_workspace_account_rows(
             workspace_id, limit=10000, offset=0
         )
         return {a.id: (a.public_id, a.name) for a in accounts if a.id is not None}

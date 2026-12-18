@@ -83,6 +83,21 @@ class AccountService:
     ) -> tuple[Sequence[Account], int]:
         return await self.account_repository.list_workspace_accounts(workspace_id, limit, offset)
 
+    async def list_account_rows(
+        self,
+        workspace_id: int,
+        limit: int = DEFAULT_LIMIT,
+        offset: int = 0,
+    ) -> Sequence[Account]:
+        """Account rows without the total count.
+
+        For internal callers that discard the total; the paginated router path
+        keeps ``list_accounts``. spec-118.
+        """
+        return await self.account_repository.list_workspace_account_rows(
+            workspace_id, limit, offset
+        )
+
     async def get_account(self, workspace_id: int, public_id: uuid.UUID) -> Account:
         account = await self.account_repository.get_by_public_id(workspace_id, public_id)
         if not account:

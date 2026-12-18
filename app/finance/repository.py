@@ -105,6 +105,28 @@ class AccountRepository(BaseRepository[Account]):
         )
         return result.scalars().all(), total
 
+    async def list_workspace_account_rows(
+        self,
+        workspace_id: int,
+        limit: int = DEFAULT_LIMIT,
+        offset: int = 0,
+    ) -> Sequence[Account]:
+        """Account rows without the total count.
+
+        ``list_workspace_accounts`` always runs a ``count(*)`` sub-query for the
+        paginated router paths. Every internal caller discards the total
+        (``accounts, _ = await ...``), so for them that second round trip is
+        pure waste. spec-118.
+        """
+        result = await self.session.execute(
+            select(Account)
+            .where(Account.workspace_id == workspace_id)
+            .order_by(Account.created_at.desc(), Account.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return result.scalars().all()
+
     async def get_by_public_id(self, workspace_id: int, public_id: UUID) -> Account | None:
         result = await self.session.execute(
             select(Account).where(
