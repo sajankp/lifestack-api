@@ -1,6 +1,6 @@
 import uuid
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, status
 
@@ -84,6 +84,8 @@ async def list_orders(
     order_type: str | None = None,
     search: str | None = None,
     account_id: uuid.UUID | None = None,
+    sort_by: Literal["occurred_at", "symbol"] = "occurred_at",
+    sort_dir: Literal["asc", "desc"] = "desc",
 ):
     account = (
         await account_service.account_repository.get_by_public_id(workspace_id, account_id)
@@ -100,6 +102,8 @@ async def list_orders(
         account_id=account.id if account is not None else None,
         order_type=order_type,
         search=search,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
     )
     if not orders:
         return build_page([], total, pagination)

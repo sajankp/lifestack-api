@@ -1916,6 +1916,41 @@ async def test_orders_account_filter_is_applied_before_pagination(client: AsyncC
 
 
 @pytest.mark.asyncio
+async def test_orders_sorting_is_applied_before_pagination(client: AsyncClient):
+    account_map = await _register_and_login(
+        client,
+        email="orders-sort-before-page@example.com",
+        username="orders-sort-before-page",
+        password="TestPass123!",
+    )
+    await _create_holding_via_order(
+        client,
+        account_map["brokerage"],
+        "NVDA",
+        "1.00000000",
+        "100.00",
+        occurred_at="2026-12-30T12:00:00Z",
+    )
+    await _create_holding_via_order(
+        client,
+        account_map["brokerage"],
+        "AAPL",
+        "1.00000000",
+        "100.00",
+        occurred_at="2026-12-29T12:00:00Z",
+    )
+
+    response = await client.get(
+        "/v1/investing/orders",
+        params={"sort_by": "symbol", "sort_dir": "asc", "limit": 1, "offset": 0},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 2
+    assert [item["symbol"] for item in response.json()["items"]] == ["AAPL"]
+
+
+@pytest.mark.asyncio
 async def test_net_worth_lists_brokerage_cash_accounts(client: AsyncClient):
     account_map = await _register_and_login(
         client,
