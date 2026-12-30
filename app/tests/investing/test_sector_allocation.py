@@ -35,18 +35,8 @@ from app.tests.integration.test_investing import (
     _create_holding_via_order,
     _register_and_login,
     _submit_holding_price,
+    _write_constituents_for_test,
 )
-
-
-@pytest.fixture(autouse=True)
-def _no_network_price_lookup(monkeypatch):
-    """Keep instruments/companies workspace-scoped (no live price lookup)."""
-
-    async def _none(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr("app.investing.service._fetch_stock_price", _none)
-
 
 _SNAPSHOT_DATE = date(2026, 11, 1)
 _FETCHED_T1 = "2026-11-01T10:00:00Z"
@@ -122,10 +112,7 @@ async def _write_snapshot(
         "renormalise": False,
         "overwrite_existing": overwrite_existing,
     }
-    res = await client.post(
-        f"/v1/investing/instruments/{instrument_public_id}/constituents", json=payload
-    )
-    assert res.status_code == 201, res.text
+    await _write_constituents_for_test(instrument_public_id, payload)
 
 
 def _constituent(

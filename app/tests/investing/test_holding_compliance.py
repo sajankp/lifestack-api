@@ -646,5 +646,5 @@ async def test_list_holdings_includes_halal_verdict_and_theme_tags(
     assert aapl_item["theme_tags"] == ["AI power/grid", "battery"]
 
     msft_item = by_symbol["MSFT"]
-    assert "halal_verdict" not in msft_item
-    assert "theme_tags" not in msft_item
+    assert msft_item["halal_verdict"] is None
+    assert msft_item["theme_tags"] == []

@@ -43,15 +43,11 @@ from app.application.jobs_digest import (
     weekly_summary_job,
 )
 from app.application.jobs_finance import (
-    BHAVCOPY_PRICE_FEED_LOCK_KEY,
     FX_RATE_INGESTION_LOCK_KEY,
-    INVESTMENT_CLOSING_PRICES_LOCK_KEY,
     NET_WORTH_SNAPSHOT_LOCK_KEY,
     RECURRING_TRANSACTIONS_LOCK_KEY,
     WEEKLY_WEALTH_LOCK_KEY,
-    bhavcopy_price_feed_job,
     fx_rate_ingestion_job,
-    investment_closing_prices_job,
     load_reference_securities_job,
     merge_company_identities_job,
     net_worth_snapshot_job,
@@ -73,14 +69,12 @@ logger = structlog.get_logger(__name__)
 BUDGET_GUARDRAILS_LOCK_KEY = ADVISORY_LOCK_BUDGET_GUARDRAILS
 
 __all__ = [
-    "BHAVCOPY_PRICE_FEED_LOCK_KEY",
     "BUDGET_GUARDRAILS_LOCK_KEY",
     "DASHBOARD_INSIGHTS_LOCK_KEY",
     "EMAIL_DELIVERY_LOCK_KEY",
     "EXPORT_CLEANUP_LOCK_KEY",
     "FX_RATE_INGESTION_LOCK_KEY",
     "IMPORT_PREVIEW_CLEANUP_LOCK_KEY",
-    "INVESTMENT_CLOSING_PRICES_LOCK_KEY",
     "JOB_FAILURE_DIGEST_LOCK_KEY",
     "JOB_HEALTH_HEARTBEAT_LOCK_KEY",
     "KPI_GUARDRAILS_LOCK_KEY",
@@ -102,7 +96,6 @@ __all__ = [
     "_default_retry_policy",
     "_release_session_advisory_lock",
     "_resolve_owner_workspace_and_user",
-    "bhavcopy_price_feed_job",
     "budget_guardrails_job",
     "dashboard_insights_job",
     "email_delivery_job",
@@ -111,7 +104,6 @@ __all__ = [
     "fx_rate_ingestion_job",
     "import_preview_cleanup_job",
     "ingest_fx_rates",
-    "investment_closing_prices_job",
     "job_failure_digest_job",
     "job_health_heartbeat_job",
     "kpi_guardrails_job",

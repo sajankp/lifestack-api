@@ -78,6 +78,8 @@ class HoldingResponse(BaseModel):
     book_value: Decimal | None = None
     gain_loss: Decimal | None = None
     gain_loss_pct: Decimal | None = None
+    halal_verdict: ComplianceVerdict | None = None
+    theme_tags: list[str] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True, json_encoders={Decimal: str})
 
@@ -491,36 +493,6 @@ class OverlapAnalyticsResponse(BaseModel):
     overlaps: list[OverlapRow]
 
     model_config = ConfigDict(json_encoders={Decimal: str})
-
-
-class HoldingPriceItem(BaseModel):
-    holding_public_id: uuid.UUID
-    unit_price: Decimal = Field(..., gt=0, le=Decimal("1000000"))
-
-
-class HoldingPriceBulkCreate(BaseModel):
-    price_date: date
-    prices: list[HoldingPriceItem] = Field(default_factory=list, min_length=1, max_length=500)
-
-    @field_validator("price_date")
-    @classmethod
-    def validate_price_date(cls, value: date) -> date:
-        today = datetime.now(UTC).date()
-        if value > today:
-            raise ValueError("Price date cannot be in the future")
-        if value < date(1900, 1, 1):
-            raise ValueError("Price date cannot be before year 1900")
-        return value
-
-    @field_validator("prices")
-    @classmethod
-    def validate_unique_holdings(cls, value: list[HoldingPriceItem]) -> list[HoldingPriceItem]:
-        seen: set[uuid.UUID] = set()
-        for item in value:
-            if item.holding_public_id in seen:
-                raise ValueError(f"Duplicate holding_public_id found: {item.holding_public_id}")
-            seen.add(item.holding_public_id)
-        return value
 
 
 class PerformanceSummaryResponse(BaseModel):

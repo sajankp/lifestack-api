@@ -18,9 +18,8 @@ class RetryPolicy:
 
 
 # Exceptions that mean "transient, worth another try" for the opted-in
-# external-API jobs (spec-088): fx_rate_ingestion_job, bhavcopy_price_feed_job,
-# investment_closing_prices_job. httpx.HTTPError covers both transport-level
-# failures (timeouts, connection resets) and non-2xx HTTPStatusError; a bare
+# external-API jobs (spec-088): fx_rate_ingestion_job. httpx.HTTPError covers
+# both transport-level failures (timeouts, connection resets) and non-2xx HTTPStatusError; a bare
 # TimeoutError/ConnectionError covers non-httpx blocking calls.
 TRANSIENT_JOB_EXCEPTIONS: tuple[type[Exception], ...] = (
     httpx.HTTPError,

@@ -1,235 +1,12 @@
-import csv
 import uuid
 from collections.abc import Sequence
-from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING
-from zoneinfo import ZoneInfo
-
-if TYPE_CHECKING:
-    pass
-
-import sys
-
-import httpx
+from datetime import UTC, datetime
 
 from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError
-from app.investing.models import (
-    Company,
-    Instrument,
-    InstrumentType,
-)
-from app.investing.repository import (
-    CompanyRepository,
-    InstrumentRepository,
-)
+from app.investing.models import Company, Instrument, InstrumentType
+from app.investing.repository import CompanyRepository, InstrumentRepository
 from app.investing.response_helpers import instrument_response
-from app.investing.schemas import (
-    InstrumentCreate,
-    InstrumentResponse,
-    InstrumentUpdate,
-)
-
-
-def _resolve_stock_price_fetcher():
-    facade = sys.modules.get("app.investing.service")
-    if facade is not None and hasattr(facade, "_fetch_stock_price"):
-        return facade._fetch_stock_price
-    return _fetch_stock_price
-
-
-def _previous_weekday(value: date) -> date:
-    candidate = value - timedelta(days=1)
-    while candidate.weekday() >= 5:
-        candidate -= timedelta(days=1)
-    return candidate
-
-
-def _latest_completed_nse_trading_day(now_utc: datetime) -> date:
-    """Most recent NSE session that can have published a close, from the IST clock.
-
-    An NSE session of IST date D closes 15:30 IST. At any instant, the latest
-    session that can be complete is the previous IST weekday: before 15:30
-    IST today's session is still running (or unstarted), and after midnight
-    IST the new IST date's session has not run yet. Anchoring to the IST
-    calendar date -- not the UTC date -- keeps the 04:15 IST bhavcopy run
-    (22:45 UTC) on the session that just ended instead of the one before it.
-    """
-    ist_today = now_utc.astimezone(ZoneInfo("Asia/Kolkata")).date()
-    return _previous_weekday(ist_today)
-
-
-def _latest_completed_market_close(now_utc: datetime) -> date:
-    """Most recent trading session considered closed at the 23:00 UTC refresh.
-
-    spec-089 schedules investment_closing_prices_job at 23:00 UTC -- past the
-    worst-case winter US settle with ~1h margin -- so on a weekday the same
-    UTC date's session (US close just settled; NSE session closed that UTC
-    morning) is the latest completed one. On weekends it steps back to Friday.
-    """
-    today = now_utc.date()
-    if today.weekday() < 5:
-        return today
-    return _previous_weekday(today)
-
-
-async def _fetch_stock_price(
-    client: httpx.AsyncClient, symbol: str, currency: str | None = None
-) -> tuple[date, Decimal] | None:
-    sym = symbol.upper().strip()
-    if currency and currency.upper() == "INR" and "." not in sym:
-        sym = f"{sym}.NS"
-
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
-    }
-    try:
-        resp = await client.get(
-            url,
-            headers=headers,
-            params={"interval": "1d", "range": "10d", "events": "history"},
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        result = data.get("chart", {}).get("result")
-        if result and len(result) > 0:
-            chart = result[0]
-            timestamps = chart.get("timestamp") or []
-            closes = ((chart.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
-            today = datetime.now(UTC).date()
-            completed = [
-                (datetime.fromtimestamp(timestamp, UTC).date(), Decimal(str(close)))
-                for timestamp, close in zip(timestamps, closes, strict=False)
-                if close is not None and datetime.fromtimestamp(timestamp, UTC).date() < today
-            ]
-            if completed:
-                return max(completed, key=lambda item: item[0])
-    except Exception:
-        pass
-    return None
-
-
-async def fetch_yahoo_identity(client: httpx.AsyncClient, symbol: str) -> dict | None:
-    """Symbol -> name/exchange/currency/type quote lookup (spec-083 §7.2).
-
-    Reuses the same Yahoo chart endpoint as `_fetch_stock_price` (its `meta`
-    block already carries identity fields alongside price history) instead
-    of a second provider integration. This is quote-level identity only —
-    NOT the retired `topHoldings` constituent provider (spec-032), which
-    stays retired.
-    """
-    sym = symbol.upper().strip()
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
-    }
-    try:
-        resp = await client.get(url, headers=headers, params={"interval": "1d", "range": "1d"})
-        resp.raise_for_status()
-        data = resp.json()
-        result = (data.get("chart", {}).get("result") or [None])[0]
-        if not result:
-            return None
-        meta = result.get("meta") or {}
-        ticker = meta.get("symbol")
-        name = meta.get("longName") or meta.get("shortName")
-        if not ticker or not name:
-            return None
-        yahoo_type = (meta.get("instrumentType") or "").upper()
-        security_type = {"ETF": "etf", "MUTUALFUND": "mutual_fund"}.get(yahoo_type, "stock")
-        return {
-            "ticker": ticker,
-            "name": name,
-            "exchange": meta.get("fullExchangeName") or meta.get("exchangeName"),
-            "country_code": "IN" if ticker.endswith((".NS", ".BO")) else None,
-            "security_type": security_type,
-        }
-    except Exception:
-        return None
-
-
-async def _fetch_all_amfi_navs(
-    client: httpx.AsyncClient,
-) -> dict[str, tuple[date, Decimal]]:
-    navs: dict[str, tuple[date, Decimal]] = {}
-    try:
-        response = await client.get("https://portal.amfiindia.com/spages/NAVAll.txt")
-        response.raise_for_status()
-        for line in response.text.splitlines():
-            fields = line.split(";")
-            if len(fields) < 6:
-                continue
-            code = fields[0].strip()
-            if not code.isdigit():
-                continue
-            try:
-                nav = Decimal(fields[4].strip())
-                nav_date = datetime.strptime(fields[5].strip(), "%d-%b-%Y").date()
-                navs[code] = (nav_date, nav)
-            except (ValueError, ArithmeticError):
-                continue
-    except httpx.HTTPError:
-        return {}
-    return navs
-
-
-def _get_amfi_nav(
-    scheme_code: str, navs: dict[str, tuple[date, Decimal]]
-) -> tuple[date, Decimal] | None:
-    code = scheme_code.strip()
-    if not code.isdigit():
-        return None
-    return navs.get(code)
-
-
-async def _fetch_nse_bhavcopy(
-    client: httpx.AsyncClient, trade_date: date
-) -> dict[str, tuple[date, Decimal]]:
-    """Official NSE end-of-day security-wise price CSV (spec-057).
-
-    NSE has rotated the bhavcopy URL/format before and requires session
-    cookies from a prior request to the main site before archive requests
-    reliably succeed; this returns {} on any failure (feed outage, trading
-    holiday, unparseable format) so callers degrade to the existing
-    Yahoo-backed fallback rather than blocking the whole refresh cycle —
-    same failure contract as ``_fetch_all_amfi_navs``.
-    """
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
-        ),
-        "Accept": "text/csv,application/csv,*/*",
-    }
-    navs: dict[str, tuple[date, Decimal]] = {}
-    try:
-        await client.get("https://www.nseindia.com", headers=headers, follow_redirects=True)
-        url = (
-            "https://archives.nseindia.com/products/content/"
-            f"sec_bhavdata_full_{trade_date.strftime('%d%m%Y')}.csv"
-        )
-        resp = await client.get(url, headers=headers, follow_redirects=True)
-        resp.raise_for_status()
-        for raw_row in csv.DictReader(resp.text.splitlines()):
-            row = {
-                (k or "").strip().upper(): (v.strip() if isinstance(v, str) else v)
-                for k, v in raw_row.items()
-            }
-            if row.get("SERIES") != "EQ":
-                continue
-            symbol = row.get("SYMBOL", "")
-            close_raw = row.get("CLOSE_PRICE") or row.get("CLOSE")
-            if not symbol or not close_raw:
-                continue
-            try:
-                close = Decimal(close_raw)
-            except InvalidOperation:
-                continue
-            navs[symbol.upper()] = (trade_date, close)
-    except Exception:
-        return {}
-    return navs
+from app.investing.schemas import InstrumentCreate, InstrumentResponse, InstrumentUpdate
 
 
 class InstrumentService:
@@ -278,14 +55,6 @@ class InstrumentService:
 
     async def create_instrument(self, workspace_id: int, payload: InstrumentCreate) -> Instrument:
         target_workspace_id = workspace_id
-        try:
-            async with httpx.AsyncClient() as client:
-                price_info = await _resolve_stock_price_fetcher()(client, payload.symbol)
-                if price_info is not None:
-                    target_workspace_id = None
-        except Exception:
-            # Fallback to workspace-scoped instrument on external API failure
-            pass
 
         existing = await self.instrument_repo.get_by_symbol(target_workspace_id, payload.symbol)
         if existing is not None:
@@ -332,13 +101,6 @@ class InstrumentService:
         display_name = instrument_name or symbol
 
         target_workspace_id = workspace_id
-        try:
-            async with httpx.AsyncClient() as client:
-                price_info = await _resolve_stock_price_fetcher()(client, symbol)
-                if price_info is not None:
-                    target_workspace_id = None
-        except Exception:
-            pass
 
         company: Company | None = None
         if instrument_type == InstrumentType.stock:

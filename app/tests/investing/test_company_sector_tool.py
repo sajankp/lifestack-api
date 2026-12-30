@@ -39,16 +39,6 @@ from app.tests.investing.test_sector_allocation import (
 )
 
 
-@pytest.fixture(autouse=True)
-def _no_network_price_lookup(monkeypatch):
-    """Keep instruments/companies workspace-scoped (no live price lookup)."""
-
-    async def _none(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr("app.investing.service._fetch_stock_price", _none)
-
-
 @pytest.fixture
 async def tools(monkeypatch):
     monkeypatch.setattr(settings, "MCP_BASE_URL", "https://api.lifestack.test")

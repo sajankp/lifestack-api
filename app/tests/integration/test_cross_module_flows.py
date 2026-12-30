@@ -3,6 +3,11 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
+
+from app.core.database import postgres
+from app.investing.models import Holding
+from app.investing.repository import HoldingPriceRepository
 
 
 async def _register_and_login(client: AsyncClient, suffix: str) -> dict:
@@ -115,15 +120,18 @@ async def test_investing_performance_summary_endpoint(client: AsyncClient):
     holdings_list = await client.get("/v1/investing/holdings", cookies=creds["cookies"])
     hid = next(h["public_id"] for h in holdings_list.json()["items"] if h["symbol"] == "AAPL")
 
-    price = await client.post(
-        "/v1/investing/prices",
-        json={
-            "price_date": datetime.now(UTC).date().isoformat(),
-            "prices": [{"holding_public_id": hid, "unit_price": "120.00"}],
-        },
-        cookies=creds["cookies"],
-    )
-    assert price.status_code == 201
+    async with postgres.async_session_maker() as session:
+        holding = (
+            await session.execute(select(Holding).where(Holding.public_id == uuid.UUID(hid)))
+        ).scalar_one()
+        await HoldingPriceRepository(session).upsert_price(
+            workspace_id=holding.workspace_id,
+            holding_id=holding.id,
+            price_date=datetime.now(UTC).date(),
+            unit_price="120.00",
+            source="manual",
+        )
+        await session.commit()
 
     perf = await client.get("/v1/investing/performance/summary", cookies=creds["cookies"])
     assert perf.status_code == 200

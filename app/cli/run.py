@@ -5,14 +5,12 @@ import traceback
 from datetime import datetime
 
 from app.application.jobs import (
-    bhavcopy_price_feed_job,
     budget_guardrails_job,
     dashboard_insights_job,
     email_delivery_job,
     export_cleanup_job,
     fx_rate_ingestion_job,
     import_preview_cleanup_job,
-    investment_closing_prices_job,
     job_failure_digest_job,
     job_health_heartbeat_job,
     kpi_guardrails_job,
@@ -126,14 +124,12 @@ async def recompute_holding_costs_job(workspace_id: int | None = None) -> None:
 
 
 JOBS = {
-    "bhavcopy_price_feed": bhavcopy_price_feed_job,
     "budget_guardrails": budget_guardrails_job,
     "dashboard_insights": dashboard_insights_job,
     "email_delivery": email_delivery_job,
     "export_cleanup": export_cleanup_job,
     "fx_rate_ingestion": fx_rate_ingestion_job,
     "import_preview_cleanup": import_preview_cleanup_job,
-    "investment_closing_prices": investment_closing_prices_job,
     "job_failure_digest": job_failure_digest_job,
     "job_health_heartbeat": job_health_heartbeat_job,
     "kpi_guardrails": kpi_guardrails_job,
@@ -158,7 +154,6 @@ JOBS = {
 WORKSPACE_SCOPED_JOBS = {
     "budget_guardrails",
     "dashboard_insights",
-    "investment_closing_prices",
     "kpi_guardrails",
     "medication_reminder",
     "merge_company_identities",

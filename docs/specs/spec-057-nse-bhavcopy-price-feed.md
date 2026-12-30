@@ -4,6 +4,9 @@
 **Status:** Implemented (api#106, merged 2026-07-04)
 **Depends on:** none (additive to the existing `investment_closing_prices_job` / `PerformanceService.refresh_workspace_prices` pipeline)
 
+> **Retired:** The NSE and fallback price-feed jobs described here were removed by
+> [spec-120](spec-120-mcp-only-investment-market-data.md). Existing price history is retained.
+
 ---
 
 ## Problem

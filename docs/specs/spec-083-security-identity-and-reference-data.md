@@ -5,6 +5,10 @@
 **Depends on:** spec-012 (look-through analytics), spec-034 (constituent CSV import)
 **Supersedes/closes:** spec-012 §8 "Identifier mapping drift"; spec-032 Open Question 4 (name-variant company duplication)
 
+> **Update:** The optional Yahoo identity lookup described here was removed by
+> [spec-120](spec-120-mcp-only-investment-market-data.md). Bundled reference matching and
+> local/manual instrument identity fields remain available.
+
 ## Implementation Notes (2026-07-15, API side) / (2026-07-16, Web side)
 
 Landed on `feat/spec-083-security-identity-reference-data` in `lifestack-api` (api PR #175)

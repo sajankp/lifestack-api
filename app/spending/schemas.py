@@ -350,6 +350,7 @@ class RecurringTransactionUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=500)
     frequency: Literal["daily", "weekly", "monthly", "yearly"] | None = None
     interval: int | None = Field(default=None, ge=1)
+    anchor_date: date | None = None
     end_date: date | None = None
     is_active: bool | None = None
     monthly_mode: MonthlyModeLiteral | None = Field(default=None)

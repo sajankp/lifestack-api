@@ -1,11 +1,7 @@
 """spec-089: deterministic IST-morning daily job schedule.
 
-Replaces jitter with fixed UTC cron times so the schedule respects real data
-dependencies -- the regression this spec exists to fix is bhavcopy_price_feed
-(the preferred official NSE price source) racing investment_closing_prices
-(Yahoo fallback) when both carried +-60min jitter (see a025a1a). Asserts exact
-registered trigger fields (not ranges) and the full monotonic ordering across
-the UTC-midnight boundary.
+Asserts exact registered trigger fields and the full monotonic ordering across
+the UTC-midnight boundary. Investment price-feed jobs were retired in spec-120.
 """
 
 import pytest
@@ -26,8 +22,6 @@ def _expected_schedule() -> list[tuple[str, int, int]]:
         ("import_preview_cleanup", 22, 0),
         ("fx_rate_ingestion", 22, 15),
         ("recurring_transactions", settings.RECURRING_TXN_GENERATION_HOUR, 30),
-        ("bhavcopy_price_feed", 22, 45),
-        ("investment_closing_prices", 23, 0),
         ("net_worth_snapshot", 23, 15),
         ("dashboard_insights", 23, 30),
         ("morning_briefing", settings.BRIEFING_JOB_HOUR_UTC, settings.BRIEFING_JOB_MINUTE_UTC),
@@ -85,23 +79,13 @@ async def test_job_health_heartbeat_registered_monday_after_digest(running_sched
 
 
 @pytest.mark.asyncio
-async def test_bhavcopy_strictly_precedes_investment_closing_prices(running_scheduler):
-    """The regression this spec fixes: bhavcopy (preferred official NSE close)
-    must run before investment_closing_prices (Yahoo fallback), or INR
-    holdings silently get priced from the fallback instead."""
-    assert _utc_minutes_since_2130("bhavcopy_price_feed") < _utc_minutes_since_2130(
-        "investment_closing_prices"
-    )
-
-
 @pytest.mark.asyncio
 async def test_full_dependency_chain_is_monotonic_across_midnight(running_scheduler):
-    """fx < closing < net_worth < insights < briefing < digest, in real
+    """fx < net_worth < insights < briefing < digest, in real
     wall-clock order -- even though digest's 00:00 UTC is numerically smaller
     than briefing's 23:45 UTC, it runs later in real time (next calendar day)."""
     chain = [
         "fx_rate_ingestion",
-        "investment_closing_prices",
         "net_worth_snapshot",
         "dashboard_insights",
         "morning_briefing",
@@ -112,13 +96,9 @@ async def test_full_dependency_chain_is_monotonic_across_midnight(running_schedu
 
 
 @pytest.mark.asyncio
-async def test_investment_closing_prices_no_earlier_than_us_close_floor(running_scheduler):
-    """23:00 UTC is the binding floor: ~1h margin past the worst-case (EST)
-    US market close settle, so valuations aren't computed on stale/missing
-    data."""
-    hour = int(_cron_field("investment_closing_prices", "hour"))
-    minute = int(_cron_field("investment_closing_prices", "minute"))
-    assert (hour, minute) >= (23, 0)
+async def test_external_investment_price_jobs_are_not_registered(running_scheduler):
+    assert scheduler.get_job("bhavcopy_price_feed") is None
+    assert scheduler.get_job("investment_closing_prices") is None
 
 
 @pytest.mark.asyncio
