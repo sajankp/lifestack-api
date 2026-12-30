@@ -324,6 +324,11 @@ class ExposureAnalyticsService:
                 analysis_status="unavailable",
                 currency=None,
                 snapshot_coverage=Decimal("0"),
+                valuation_status="unavailable",
+                eligible_holding_count=sum(
+                    not self._PLACEHOLDER_SYMBOL_RE.match(h.symbol) for h in holdings
+                ),
+                valued_holding_count=0,
                 staleness_days=self.staleness_window_days,
                 warnings=[warning],
                 display_threshold_pct=display_threshold_pct,
@@ -382,9 +387,12 @@ class ExposureAnalyticsService:
             else {}
         )
 
+        eligible_holding_count = 0
+        valued_holding_count = 0
         for h in holdings:
             if self._PLACEHOLDER_SYMBOL_RE.match(h.symbol):
                 continue
+            eligible_holding_count += 1
             instrument = None
             if h.instrument_id is not None:
                 instrument = instruments_by_id.get(h.instrument_id)
@@ -426,6 +434,7 @@ class ExposureAnalyticsService:
                     f"for {display_name}"
                 )
                 continue
+            valued_holding_count += 1
 
             if instrument.instrument_type == InstrumentType.stock.value:
                 if instrument.company_id is None:
@@ -511,6 +520,15 @@ class ExposureAnalyticsService:
             if reporting_currency
             else {},
             snapshot_coverage=coverage,
+            valuation_status=(
+                "empty"
+                if eligible_holding_count == 0
+                else "complete"
+                if valued_holding_count == eligible_holding_count
+                else "partial"
+            ),
+            eligible_holding_count=eligible_holding_count,
+            valued_holding_count=valued_holding_count,
             staleness_days=self.staleness_window_days,
             warnings=warnings,
             display_threshold_pct=display_threshold_pct,

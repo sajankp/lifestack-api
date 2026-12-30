@@ -60,6 +60,9 @@ async def test_exposure_coverage_is_value_weighted_not_count_weighted(client: As
     # matching what the chart renders -- coverage near-zero here would have
     # read as an internal contradiction against this real data.
     assert Decimal(str(data["total_direct_exposure"])) == Decimal("12500")
+    assert data["valuation_status"] == "complete"
+    assert data["eligible_holding_count"] == 2
+    assert data["valued_holding_count"] == 2
 
 
 @pytest.mark.asyncio
@@ -83,3 +86,6 @@ async def test_exposure_with_no_priced_holdings_has_zero_coverage(client: AsyncC
     assert Decimal(str(data["snapshot_coverage"])) == Decimal("0")
     assert data["analysis_status"] == "partial"
     assert any("No market price" in warning for warning in data["warnings"])
+    assert data["valuation_status"] == "partial"
+    assert data["eligible_holding_count"] == 1
+    assert data["valued_holding_count"] == 0

@@ -455,6 +455,9 @@ class ExposureAnalyticsResponse(BaseModel):
     fx_as_of: datetime | None = None
     fx_rates_used: dict[str, Decimal] = Field(default_factory=dict)
     snapshot_coverage: Decimal
+    valuation_status: Literal["empty", "complete", "partial", "unavailable"]
+    eligible_holding_count: int = 0
+    valued_holding_count: int = 0
     staleness_days: int | None = None
     warnings: list[str]
     display_threshold_pct: Decimal = Decimal("0.5")
