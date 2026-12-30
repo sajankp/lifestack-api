@@ -459,7 +459,7 @@ class ExposureAnalyticsService:
                         f"Constituent weights for {display_name} total {weight_sum}; scaled down to 1"
                     )
             decomposed += 1
-            decomposed_value += value
+            decomposed_value += min(weight_sum, Decimal("1")) * value
             for row in rows:
                 lookthrough[row.constituent_company_id] = lookthrough.get(
                     row.constituent_company_id, Decimal("0")
@@ -487,7 +487,7 @@ class ExposureAnalyticsService:
         # -- see accumulators above for why count-weighting misleads.
         attempted_value = direct_value + decomposable_value
         resolved_value = direct_value + decomposed_value
-        coverage = resolved_value / attempted_value if attempted_value > 0 else Decimal("1")
+        coverage = resolved_value / attempted_value if attempted_value > 0 else Decimal("0")
         analysis_status = "complete" if coverage >= Decimal("1") and not warnings else "partial"
         total_direct = sum((r.direct_exposure for r in rows), Decimal("0"))
         total_lookthrough = sum((r.lookthrough_exposure for r in rows), Decimal("0"))
