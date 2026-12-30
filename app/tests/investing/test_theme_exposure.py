@@ -30,6 +30,7 @@ from app.tests.integration.test_investing import (
     _create_holding_via_order,
     _register_and_login,
     _submit_holding_price,
+    _write_constituents_for_test,
 )
 
 TODAY = datetime.now(UTC).date()
@@ -156,16 +157,15 @@ async def _set_company(ticker: str, sector: str | None, country: str | None) -> 
 
 
 async def _snapshot(client, instrument_id, source, rows, as_of=None, fetched_at=None):
-    res = await client.post(
-        f"/v1/investing/instruments/{instrument_id}/constituents",
-        json={
+    await _write_constituents_for_test(
+        instrument_id,
+        {
             "as_of_date": (as_of or TODAY).isoformat(),
             "source": source,
             "fetched_at": (fetched_at or datetime.now(UTC)).isoformat(),
             "constituents": rows,
         },
     )
-    assert res.status_code == 201, res.text
 
 
 async def _seed(client: AsyncClient, email: str) -> dict[str, str]:

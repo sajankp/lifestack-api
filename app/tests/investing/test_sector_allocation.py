@@ -35,6 +35,7 @@ from app.tests.integration.test_investing import (
     _create_holding_via_order,
     _register_and_login,
     _submit_holding_price,
+    _write_constituents_for_test,
 )
 
 _SNAPSHOT_DATE = date(2026, 11, 1)
@@ -111,10 +112,7 @@ async def _write_snapshot(
         "renormalise": False,
         "overwrite_existing": overwrite_existing,
     }
-    res = await client.post(
-        f"/v1/investing/instruments/{instrument_public_id}/constituents", json=payload
-    )
-    assert res.status_code == 201, res.text
+    await _write_constituents_for_test(instrument_public_id, payload)
 
 
 def _constituent(
