@@ -309,3 +309,63 @@ async def test_recurring_todo_rule_created_mid_cycle_is_not_immediately_overdue(
     next_due = date.fromisoformat(body["next_due_date"])
     assert next_due >= today
     assert next_due != past_anchor
+
+
+@pytest.mark.asyncio
+async def test_recurring_transaction_patch_anchor_date_updates_schedule(
+    client: AsyncClient,
+):
+    creds = await _register_and_login(client, uuid.uuid4().hex[:8])
+    cats = (await client.get("/v1/spending/categories", cookies=creds["cookies"])).json()["items"]
+    category_id = cats[0]["public_id"]
+    account_res = await client.post(
+        "/v1/finance/accounts",
+        json={"name": "Wallet", "account_type": "wallet", "default_currency_code": "USD"},
+        cookies=creds["cookies"],
+    )
+    assert account_res.status_code == 201, account_res.text
+    account_id = account_res.json()["public_id"]
+
+    today = datetime.now(UTC).date()
+    end_date = today + timedelta(days=20)
+    create_res = await client.post(
+        "/v1/spending/recurring",
+        json={
+            "category_id": category_id,
+            "account_id": account_id,
+            "amount": "25.00",
+            "type": "expense",
+            "frequency": "monthly",
+            "interval": 1,
+            "anchor_date": today.isoformat(),
+            "end_date": end_date.isoformat(),
+        },
+        cookies=creds["cookies"],
+    )
+    assert create_res.status_code == 201, create_res.text
+    rule_id = create_res.json()["public_id"]
+
+    new_anchor = today + timedelta(days=5)
+    patch_res = await client.patch(
+        f"/v1/spending/recurring/{rule_id}",
+        json={"anchor_date": new_anchor.isoformat()},
+        cookies=creds["cookies"],
+    )
+    assert patch_res.status_code == 200, patch_res.text
+    body = patch_res.json()
+    assert body["anchor_date"] == new_anchor.isoformat()
+    assert body["next_due_date"] == new_anchor.isoformat()
+
+    null_res = await client.patch(
+        f"/v1/spending/recurring/{rule_id}",
+        json={"anchor_date": None},
+        cookies=creds["cookies"],
+    )
+    assert null_res.status_code == 422
+
+    past_end_res = await client.patch(
+        f"/v1/spending/recurring/{rule_id}",
+        json={"anchor_date": (end_date + timedelta(days=1)).isoformat()},
+        cookies=creds["cookies"],
+    )
+    assert past_end_res.status_code == 422

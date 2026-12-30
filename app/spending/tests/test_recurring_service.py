@@ -307,6 +307,121 @@ async def test_update_recurring_schedule_recomputes_next_due_date(
 
 
 @pytest.mark.asyncio
+async def test_update_recurring_anchor_date_recomputes_next_due_date(
+    recurring_service, mock_recurring_repo
+):
+    public_id = uuid.uuid4()
+    today = datetime.now(UTC).date()
+    initial_anchor = today
+    new_anchor = today + timedelta(days=10)
+    existing = RecurringTransaction(
+        id=1,
+        public_id=public_id,
+        workspace_id=1,
+        user_id=10,
+        category_id=5,
+        amount=Decimal("100.00"),
+        type=TransactionType.expense,
+        frequency="monthly",
+        interval=1,
+        anchor_date=initial_anchor,
+        next_due_date=initial_anchor,
+        monthly_mode="day_of_month",
+        is_active=True,
+    )
+    mock_recurring_repo.get_by_public_id.return_value = existing
+    mock_recurring_repo.save.side_effect = lambda item: item
+
+    result = await recurring_service.update_recurring(
+        1,
+        public_id,
+        RecurringTransactionUpdate(anchor_date=new_anchor),
+    )
+
+    assert result.anchor_date == new_anchor
+    assert result.next_due_date == new_anchor
+    mock_recurring_repo.save.assert_called_once_with(existing)
+
+
+@pytest.mark.asyncio
+async def test_update_recurring_unchanged_anchor_date_preserves_next_due_date(
+    recurring_service, mock_recurring_repo
+):
+    public_id = uuid.uuid4()
+    today = datetime.now(UTC).date()
+    already_advanced_due = today + timedelta(days=30)
+    existing = RecurringTransaction(
+        id=1,
+        public_id=public_id,
+        workspace_id=1,
+        user_id=10,
+        category_id=5,
+        amount=Decimal("100.00"),
+        type=TransactionType.expense,
+        frequency="monthly",
+        interval=1,
+        anchor_date=today,
+        next_due_date=already_advanced_due,
+        monthly_mode="day_of_month",
+        is_active=True,
+    )
+    mock_recurring_repo.get_by_public_id.return_value = existing
+    mock_recurring_repo.save.side_effect = lambda item: item
+
+    result = await recurring_service.update_recurring(
+        1,
+        public_id,
+        RecurringTransactionUpdate(anchor_date=today, amount=Decimal("125.00")),
+    )
+
+    assert result.amount == Decimal("125.00")
+    assert result.anchor_date == today
+    assert result.next_due_date == already_advanced_due
+    mock_recurring_repo.save.assert_called_once_with(existing)
+
+
+@pytest.mark.asyncio
+async def test_update_recurring_rejects_null_anchor_date_and_anchor_after_end_date(
+    recurring_service, mock_recurring_repo
+):
+    public_id = uuid.uuid4()
+    today = datetime.now(UTC).date()
+    existing = RecurringTransaction(
+        id=1,
+        public_id=public_id,
+        workspace_id=1,
+        user_id=10,
+        category_id=5,
+        amount=Decimal("100.00"),
+        type=TransactionType.expense,
+        frequency="monthly",
+        interval=1,
+        anchor_date=today,
+        next_due_date=today,
+        end_date=today + timedelta(days=15),
+        monthly_mode="day_of_month",
+        is_active=True,
+    )
+    mock_recurring_repo.get_by_public_id.return_value = existing
+
+    with pytest.raises(ValidationError) as exc_null:
+        await recurring_service.update_recurring(
+            1,
+            public_id,
+            RecurringTransactionUpdate(anchor_date=None),
+        )
+    assert "anchor_date cannot be null" in str(exc_null.value.detail)
+
+    with pytest.raises(ValidationError) as exc_after:
+        await recurring_service.update_recurring(
+            1,
+            public_id,
+            RecurringTransactionUpdate(anchor_date=today + timedelta(days=20)),
+        )
+    assert "end_date cannot be before anchor_date" in str(exc_after.value.detail)
+
+
+@pytest.mark.asyncio
 async def test_upcoming_preview_success(
     recurring_service, mock_recurring_repo, mock_category_repo, mock_account_repo
 ):
