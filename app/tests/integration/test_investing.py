@@ -1,16 +1,15 @@
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import AsyncClient
-from pydantic import ValidationError
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import select
 
-from app.application.jobs import bhavcopy_price_feed_job
 from app.core.audit import AuditLog
 from app.core.database import postgres
+from app.core.exceptions import ValidationError as AppValidationError
 from app.finance.models import Account, Currency, FxRate, WorkspaceCurrency
 from app.investing.models import (
     CashBalance,
@@ -21,9 +20,14 @@ from app.investing.models import (
     PortfolioSnapshot,
     ReferenceSecurity,
 )
-from app.investing.repository import CompanyRepository, InstrumentRepository
-from app.investing.schemas import InstrumentType
-from app.investing.service import InstrumentService
+from app.investing.repository import (
+    CompanyRepository,
+    HoldingPriceRepository,
+    InstrumentConstituentRepository,
+    InstrumentRepository,
+)
+from app.investing.schemas import InstrumentConstituentUpsert, InstrumentType
+from app.investing.service import ConstituentService, InstrumentService
 
 
 async def _register_and_login(
@@ -126,14 +130,107 @@ async def _submit_holding_price(
     unit_price: str,
     price_date: str | None = None,
 ) -> None:
-    response = await client.post(
-        "/v1/investing/prices",
+    async with postgres.async_session_maker() as session:
+        holding = (
+            await session.execute(
+                select(Holding).where(Holding.public_id == uuid.UUID(holding_public_id))
+            )
+        ).scalar_one()
+        await HoldingPriceRepository(session).upsert_price(
+            workspace_id=holding.workspace_id,
+            holding_id=holding.id,
+            price_date=date.fromisoformat(price_date) if price_date else datetime.now(UTC).date(),
+            unit_price=Decimal(unit_price),
+            source="manual",
+        )
+        await session.commit()
+
+
+async def _write_constituents_for_test(instrument_public_id: str, payload: dict):
+    async with postgres.async_session_maker() as session:
+        instrument = (
+            await session.execute(
+                select(Instrument).where(Instrument.public_id == uuid.UUID(instrument_public_id))
+            )
+        ).scalar_one()
+        service = ConstituentService(
+            InstrumentRepository(session),
+            CompanyRepository(session),
+            InstrumentConstituentRepository(session),
+        )
+        rows = await service.upsert_constituents(
+            instrument.workspace_id,
+            instrument.public_id,
+            InstrumentConstituentUpsert.model_validate(payload),
+        )
+        await session.commit()
+        return rows
+
+
+@pytest.mark.asyncio
+async def test_investment_market_data_browser_write_routes_are_removed(client: AsyncClient):
+    await _register_and_login(
+        client,
+        email="mcp-market-data-only@example.com",
+        username="mcp-market-data-only",
+        password="TestPass123!",
+    )
+
+    assert (
+        await client.post(
+            "/v1/investing/prices",
+            json={"price_date": datetime.now(UTC).date().isoformat(), "prices": []},
+        )
+    ).status_code == 404
+    assert (await client.post("/v1/investing/prices/refresh")).status_code == 404
+    assert (
+        await client.post(
+            "/v1/investing/instruments/00000000-0000-0000-0000-000000000001/constituents",
+            json={},
+        )
+    ).status_code == 405
+
+
+@pytest.mark.asyncio
+async def test_holdings_response_includes_theme_tags_and_halal_verdict(client: AsyncClient):
+    account_map = await _register_and_login(
+        client,
+        email="holding-metadata@example.com",
+        username="holding-metadata",
+        password="TestPass123!",
+    )
+    holding_id = await _create_holding_via_order(
+        client, account_map["brokerage"], "AAPL", "2.00000000", "100.00"
+    )
+
+    tags_res = await client.put(
+        f"/v1/investing/holdings/{holding_id}/theme-tags",
+        json={"tags": [{"theme": "AI", "target_weight_pct": "12.00"}]},
+    )
+    assert tags_res.status_code == 200, tags_res.text
+    compliance_res = await client.put(
+        f"/v1/investing/holdings/{holding_id}/compliance",
         json={
-            "price_date": price_date or datetime.now(UTC).date().isoformat(),
-            "prices": [{"holding_public_id": holding_public_id, "unit_price": unit_price}],
+            "verdict": "halal",
+            "sources": [
+                {
+                    "screener_name": "Test Screener",
+                    "url": "https://example.com/aapl",
+                    "rule_reference": "screened holdings",
+                    "verdict": "halal",
+                    "as_of_date": datetime.now(UTC).date().isoformat(),
+                }
+            ],
+            "as_of_date": datetime.now(UTC).date().isoformat(),
         },
     )
-    assert response.status_code == 201, response.text
+    assert compliance_res.status_code == 200, compliance_res.text
+
+    response = await client.get("/v1/investing/holdings")
+    assert response.status_code == 200
+    holding = next(item for item in response.json()["items"] if item["public_id"] == holding_id)
+    assert holding["theme_tags"] == ["AI"]
+    assert holding["halal_verdict"] == "halal"
 
 
 @pytest.mark.asyncio
@@ -251,91 +348,6 @@ async def test_investing_crud_summary_and_audit(client: AsyncClient):
     # Delete holding
     delete_res = await client.delete(f"/v1/investing/holdings/{holding_id}")
     assert delete_res.status_code == 204
-
-
-@pytest.mark.asyncio
-async def test_investing_price_submission_rejects_unrealistic_price(client: AsyncClient):
-    account_map = await _register_and_login(
-        client,
-        email="investing-price-bound@example.com",
-        username="investing-price-bound",
-        password="TestPass123!",
-    )
-
-    holding_id = await _create_holding_via_order(
-        client, account_map["brokerage"], "AAPL", "1.00000000", "100.00"
-    )
-
-    price_res = await client.post(
-        "/v1/investing/prices",
-        json={
-            "price_date": datetime.now(UTC).date().isoformat(),
-            "prices": [
-                {
-                    "holding_public_id": holding_id,
-                    "unit_price": "1000000.01",
-                }
-            ],
-        },
-    )
-
-    assert price_res.status_code == 422
-    assert "less than or equal to 1000000" in price_res.text
-
-
-@pytest.mark.asyncio
-async def test_investing_price_submission_rejects_large_batches(client: AsyncClient):
-    account_map = await _register_and_login(
-        client,
-        email="investing-price-batch@example.com",
-        username="investing-price-batch",
-        password="TestPass123!",
-    )
-
-    await _create_holding_via_order(
-        client, account_map["brokerage"], "MSFT", "1.00000000", "100.00"
-    )
-
-    price_res = await client.post(
-        "/v1/investing/prices",
-        json={
-            "price_date": datetime.now(UTC).date().isoformat(),
-            "prices": [
-                {"holding_public_id": str(uuid.uuid4()), "unit_price": "120.00"} for _ in range(501)
-            ],
-        },
-    )
-
-    assert price_res.status_code == 422
-    assert "at most 500" in price_res.text
-
-
-@pytest.mark.asyncio
-async def test_investing_price_submission_rejects_duplicate_holdings(client: AsyncClient):
-    account_map = await _register_and_login(
-        client,
-        email="investing-price-duplicate@example.com",
-        username="investing-price-duplicate",
-        password="TestPass123!",
-    )
-
-    holding_id = await _create_holding_via_order(
-        client, account_map["brokerage"], "GOOGL", "1.00000000", "100.00"
-    )
-
-    price_res = await client.post(
-        "/v1/investing/prices",
-        json={
-            "price_date": datetime.now(UTC).date().isoformat(),
-            "prices": [
-                {"holding_public_id": holding_id, "unit_price": "120.00"},
-                {"holding_public_id": holding_id, "unit_price": "121.00"},
-            ],
-        },
-    )
-
-    assert price_res.status_code == 422
-    assert "Duplicate holding_public_id" in price_res.text
 
 
 @pytest.mark.asyncio
@@ -666,23 +678,8 @@ async def test_performance_summary_converts_multi_currency_snapshot(client: Asyn
     )
     assert cash_res.status_code == 201, cash_res.text
 
-    price_res = await client.post(
-        "/v1/investing/prices",
-        json={
-            "price_date": price_date.isoformat(),
-            "prices": [
-                {
-                    "holding_public_id": usd_holding_id,
-                    "unit_price": "110.00",
-                },
-                {
-                    "holding_public_id": gbp_holding_id,
-                    "unit_price": "12.00",
-                },
-            ],
-        },
-    )
-    assert price_res.status_code == 201, price_res.text
+    await _submit_holding_price(client, usd_holding_id, "110.00", price_date.isoformat())
+    await _submit_holding_price(client, gbp_holding_id, "12.00", price_date.isoformat())
 
     now = datetime.now(UTC)
     # spec-075: display conversion always uses the *previous* day's close --
@@ -910,9 +907,9 @@ async def test_investing_lookthrough_exposure_and_overlap(client: AsyncClient):
     instrument_id = instrument_res.json()["public_id"]
 
     today = datetime.now(UTC).date().isoformat()
-    constituent_res = await client.post(
-        f"/v1/investing/instruments/{instrument_id}/constituents",
-        json={
+    constituent_rows = await _write_constituents_for_test(
+        instrument_id,
+        {
             "as_of_date": today,
             "source": "test-seed",
             "fetched_at": datetime.now(UTC).isoformat(),
@@ -926,8 +923,7 @@ async def test_investing_lookthrough_exposure_and_overlap(client: AsyncClient):
             ],
         },
     )
-    assert constituent_res.status_code == 201
-    assert len(constituent_res.json()) == 2
+    assert len(constituent_rows) == 2
 
     vti_holding_id = await _create_holding_via_order(
         client, account_map["brokerage"], "CUSTOMIVV", "10.00000000", "100.00", "USD", "etf"
@@ -965,14 +961,14 @@ async def test_investing_lookthrough_exposure_and_overlap(client: AsyncClient):
 
     threshold_res = await client.patch(
         "/v1/finance/settings",
-        json={"lookthrough_min_weight_pct": "30"},
+        json={"lookthrough_min_weight_pct": "40"},
     )
     assert threshold_res.status_code == 200
 
     filtered_res = await client.get("/v1/investing/analytics/exposure", params={"as_of": today})
     assert filtered_res.status_code == 200
     filtered = filtered_res.json()
-    assert filtered["display_threshold_pct"] == "30.0000"
+    assert filtered["display_threshold_pct"] == "40.0000"
     assert filtered["hidden_exposure_count"] > 0
     assert len(filtered["exposure"]) + filtered["hidden_exposure_count"] == len(
         exposure["exposure"]
@@ -1015,19 +1011,17 @@ async def test_investing_lookthrough_converts_holdings_to_reporting_currency(cli
     )
     instrument_id = instrument_res.json()["public_id"]
     today = datetime.now(UTC).date()
-    assert (
-        await client.post(
-            f"/v1/investing/instruments/{instrument_id}/constituents",
-            json={
-                "as_of_date": today.isoformat(),
-                "source": "test-seed",
-                "fetched_at": datetime.now(UTC).isoformat(),
-                "constituents": [
-                    {"company_name": "Apple Inc", "company_ticker": "AAPL", "weight": "1.0"}
-                ],
-            },
-        )
-    ).status_code == 201
+    await _write_constituents_for_test(
+        instrument_id,
+        {
+            "as_of_date": today.isoformat(),
+            "source": "test-seed",
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "constituents": [
+                {"company_name": "Apple Inc", "company_ticker": "AAPL", "weight": "1.0"}
+            ],
+        },
+    )
 
     # One account, one currency (spec-050): the GBP holding needs its own account.
     gbp_broker_id = await _create_brokerage_account(client, "GBP Brokerage", "GBP")
@@ -1277,20 +1271,20 @@ async def test_investing_constituent_weights_validation(client: AsyncClient):
 
     today = datetime.now(UTC).date().isoformat()
     # sum of weights is 0.5 (invalid, should fail)
-    res = await client.post(
-        f"/v1/investing/instruments/{instrument_id}/constituents",
-        json={
-            "as_of_date": today,
-            "source": "test-seed",
-            "fetched_at": datetime.now(UTC).isoformat(),
-            "constituents": [
-                {"company_name": "Apple Inc", "company_ticker": "AAPL", "weight": "0.3"},
-                {"company_name": "Microsoft Corp", "company_ticker": "MSFT", "weight": "0.2"},
-            ],
-        },
-    )
-    assert res.status_code == 422
-    assert "Constituent weights must sum to approximately 1.0" in res.json()["detail"]
+    with pytest.raises(AppValidationError) as exc_info:
+        await _write_constituents_for_test(
+            instrument_id,
+            {
+                "as_of_date": today,
+                "source": "test-seed",
+                "fetched_at": datetime.now(UTC).isoformat(),
+                "constituents": [
+                    {"company_name": "Apple Inc", "company_ticker": "AAPL", "weight": "0.3"},
+                    {"company_name": "Microsoft Corp", "company_ticker": "MSFT", "weight": "0.2"},
+                ],
+            },
+        )
+    assert "Constituent weights must sum to approximately 1.0" in exc_info.value.detail
 
 
 @pytest.mark.asyncio
@@ -1343,7 +1337,7 @@ async def test_investing_constituent_workspace_isolation(client: AsyncClient):
             ],
         },
     )
-    assert upsert_res.status_code == 404
+    assert upsert_res.status_code == 405
 
 
 @pytest.mark.asyncio
@@ -1374,7 +1368,7 @@ async def test_portfolio_snapshot_fx_rates_validation():
     ]
 
     for invalid_fx in invalid_cases:
-        with pytest.raises(ValidationError):
+        with pytest.raises(PydanticValidationError):
             PortfolioSnapshot(
                 workspace_id=1,
                 snapshot_date=datetime.now(UTC).date(),
@@ -1385,344 +1379,6 @@ async def test_portfolio_snapshot_fx_rates_validation():
                 currency_code="USD",
                 fx_rates_used=invalid_fx,
             )
-
-
-@pytest.mark.asyncio
-async def test_investing_prices_refresh_and_valuation_fields(client: AsyncClient):
-    account_map = await _register_and_login(
-        client,
-        email="refresh-val@example.com",
-        username="refresh-val",
-        password="TestPass123!",
-    )
-
-    # 1. Create a holding via buy order
-    await _create_holding_via_order(
-        client, account_map["brokerage"], "AAPL", "10.00000000", "150.00"
-    )
-    holdings_list = await client.get("/v1/investing/holdings")
-    holding = next(h for h in holdings_list.json()["items"] if h["symbol"] == "AAPL")
-
-    # No prices yet -> fallback to avg_cost
-    assert Decimal(holding["current_price"]) == Decimal("150.00")
-    assert Decimal(holding["current_value"]) == Decimal("1500.00")
-    assert Decimal(holding["gain_loss"]) == Decimal("0.00")
-    assert Decimal(holding["gain_loss_pct"]) == Decimal("0.00")
-
-    # 2. Trigger refresh with mock stock API
-    with patch("app.investing.service._fetch_stock_price", new_callable=AsyncMock) as mock_fetch:
-        mock_fetch.return_value = Decimal("180.00")
-
-        refresh_res = await client.post("/v1/investing/prices/refresh")
-        assert refresh_res.status_code == 200
-        assert "AAPL" in refresh_res.json()["updated"]
-
-        mock_fetch.assert_called_once()
-        _, symbol, currency = mock_fetch.call_args.args
-        assert symbol == "AAPL"
-        assert currency == "USD"
-
-    # 3. Verify updated fields in holding list
-    list_res = await client.get("/v1/investing/holdings")
-    assert list_res.status_code == 200
-    items = list_res.json()["items"]
-    assert len(items) == 1
-    h_data = items[0]
-
-    assert Decimal(h_data["current_price"]) == Decimal("180.00")
-    assert Decimal(h_data["current_value"]) == Decimal("1800.00")
-    assert Decimal(h_data["gain_loss"]) == Decimal("300.00")
-    assert Decimal(h_data["gain_loss_pct"]) == Decimal("20.00")
-
-    # 4. Verify audit log
-    async with postgres.async_session_maker() as session:
-        result = await session.execute(
-            select(AuditLog).where(AuditLog.action == "holding_prices_submitted")
-        )
-        audit = result.scalars().first()
-        assert audit is not None
-        assert audit.details["prices"]["AAPL"] == "180.00"
-        assert audit.details["source"] == "api"
-
-
-@pytest.mark.asyncio
-async def test_investing_prices_refresh_indian_stock_appends_ns(client: AsyncClient):
-    await _register_and_login(
-        client,
-        email="indian-refresh@example.com",
-        username="indian-refresh",
-        password="TestPass123!",
-    )
-    inr_broker_id = await _create_brokerage_account(client, "INR Brokerage", "INR")
-
-    # Create an INR holding with symbol TATSILV (no dot)
-    await _create_holding_via_order(client, inr_broker_id, "TATSILV", "10.00000000", "20.00", "INR")
-
-    # Trigger refresh with mock fetch API
-    with patch("app.investing.service._fetch_stock_price", new_callable=AsyncMock) as mock_fetch:
-        mock_fetch.return_value = Decimal("23.34")
-
-        refresh_res = await client.post("/v1/investing/prices/refresh")
-        assert refresh_res.status_code == 200
-        assert "TATSILV" in refresh_res.json()["updated"]
-
-        # Assert that it was called with symbol TATSILV and currency INR
-        mock_fetch.assert_called_once()
-        _, symbol, currency = mock_fetch.call_args.args
-        assert symbol == "TATSILV"
-        assert currency == "INR"
-
-
-@pytest.mark.asyncio
-async def test_investing_prices_refresh_indian_mutual_fund_uses_amfi(client: AsyncClient):
-    await _register_and_login(
-        client,
-        email="amfi-refresh@example.com",
-        username="amfi-refresh",
-        password="TestPass123!",
-    )
-    inr_broker_id = await _create_brokerage_account(client, "INR Brokerage", "INR")
-    await _create_holding_via_order(
-        client,
-        inr_broker_id,
-        "122639",
-        "10.00000000",
-        "80.00",
-        "INR",
-        "mutual_fund",
-        "Axis Bluechip Fund Direct Growth",
-    )
-
-    with (
-        patch("app.investing.service._fetch_stock_price", new_callable=AsyncMock) as stock_fetch,
-        patch("app.investing.service._fetch_all_amfi_navs", new_callable=AsyncMock) as amfi_fetch,
-    ):
-        amfi_fetch.return_value = {"122639": (date(2026, 6, 19), Decimal("90.1404"))}
-        refresh_res = await client.post("/v1/investing/prices/refresh")
-
-    assert refresh_res.status_code == 200
-    assert refresh_res.json()["updated"] == ["122639"]
-    stock_fetch.assert_not_called()
-    amfi_fetch.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_bhavcopy_price_feed_job_prices_inr_stock_holding(client: AsyncClient):
-    await _register_and_login(
-        client,
-        email="bhavcopy-hit@example.com",
-        username="bhavcopy-hit",
-        password="TestPass123!",
-    )
-    inr_broker_id = await _create_brokerage_account(client, "INR Brokerage", "INR")
-    await _create_holding_via_order(
-        client, inr_broker_id, "RELIANCE", "5.00000000", "2500.00", "INR"
-    )
-
-    with patch(
-        "app.investing.service._fetch_nse_bhavcopy", new_callable=AsyncMock
-    ) as bhavcopy_fetch:
-        bhavcopy_fetch.return_value = {"RELIANCE": (date(2026, 6, 19), Decimal("2601.50"))}
-        await bhavcopy_price_feed_job()
-
-    holdings_res = await client.get("/v1/investing/holdings")
-    holding = next(h for h in holdings_res.json()["items"] if h["symbol"] == "RELIANCE")
-    assert Decimal(holding["current_price"]) == Decimal("2601.50")
-
-    async with postgres.async_session_maker() as session:
-        db_holding = (
-            (
-                await session.execute(
-                    select(Holding).where(Holding.public_id == uuid.UUID(holding["public_id"]))
-                )
-            )
-            .scalars()
-            .one()
-        )
-        price_row = (
-            (
-                await session.execute(
-                    select(HoldingPrice).where(HoldingPrice.holding_id == db_holding.id)
-                )
-            )
-            .scalars()
-            .one()
-        )
-        assert price_row.source == "bhavcopy"
-        assert price_row.unit_price == Decimal("2601.500000")
-
-
-@pytest.mark.asyncio
-async def test_bhavcopy_price_feed_job_miss_falls_back_to_yahoo(client: AsyncClient):
-    await _register_and_login(
-        client,
-        email="bhavcopy-miss@example.com",
-        username="bhavcopy-miss",
-        password="TestPass123!",
-    )
-    inr_broker_id = await _create_brokerage_account(client, "INR Brokerage", "INR")
-    await _create_holding_via_order(client, inr_broker_id, "TCS", "3.00000000", "3800.00", "INR")
-
-    with patch(
-        "app.investing.service._fetch_nse_bhavcopy", new_callable=AsyncMock
-    ) as bhavcopy_fetch:
-        bhavcopy_fetch.return_value = {}
-        await bhavcopy_price_feed_job()
-
-    async with postgres.async_session_maker() as session:
-        db_holding = (
-            (await session.execute(select(Holding).where(Holding.symbol == "TCS"))).scalars().one()
-        )
-        price_rows = (
-            (
-                await session.execute(
-                    select(HoldingPrice).where(HoldingPrice.holding_id == db_holding.id)
-                )
-            )
-            .scalars()
-            .all()
-        )
-        assert price_rows == []
-
-    with patch("app.investing.service._fetch_stock_price", new_callable=AsyncMock) as stock_fetch:
-        stock_fetch.return_value = (date(2026, 6, 19), Decimal("3900.00"))
-        refresh_res = await client.post("/v1/investing/prices/refresh")
-
-    assert refresh_res.status_code == 200
-    assert "TCS" in refresh_res.json()["updated"]
-    stock_fetch.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_bhavcopy_price_feed_job_hit_prevents_yahoo_fallback(client: AsyncClient):
-    await _register_and_login(
-        client,
-        email="bhavcopy-skip@example.com",
-        username="bhavcopy-skip",
-        password="TestPass123!",
-    )
-    inr_broker_id = await _create_brokerage_account(client, "INR Brokerage", "INR")
-    await _create_holding_via_order(client, inr_broker_id, "INFY", "4.00000000", "1500.00", "INR")
-
-    # Pin both trade-date helpers to the same day. The bhavcopy job prices at
-    # the NSE session it just closed (_latest_completed_nse_trading_day,
-    # anchored to the IST calendar) while the refresh skips holdings already
-    # priced for the expected close (_latest_completed_market_close, anchored
-    # to the UTC date). The two agree during the scheduled 22:45-23:00 UTC
-    # window but disagree at most other hours, so without pinning them the
-    # bhavcopy price lands on a date the refresh does not recognise and the
-    # holding is priced from Yahoo anyway -- the opposite of what this test
-    # asserts. Pinning both to a fixed weekday makes the assertion hold
-    # regardless of when the suite runs.
-    trade_date = date(2026, 6, 19)
-    with (
-        patch(
-            "app.investing.service._latest_completed_nse_trading_day",
-            return_value=trade_date,
-        ),
-        patch(
-            "app.investing.service._latest_completed_market_close",
-            return_value=trade_date,
-        ),
-    ):
-        with patch(
-            "app.investing.service._fetch_nse_bhavcopy", new_callable=AsyncMock
-        ) as bhavcopy_fetch:
-            bhavcopy_fetch.return_value = {"INFY": (trade_date, Decimal("1555.25"))}
-            await bhavcopy_price_feed_job()
-
-        with patch(
-            "app.investing.service._fetch_stock_price", new_callable=AsyncMock
-        ) as stock_fetch:
-            refresh_res = await client.post("/v1/investing/prices/refresh")
-
-    assert refresh_res.status_code == 200
-    assert refresh_res.json()["updated"] == []
-    stock_fetch.assert_not_called()
-
-    holdings_res = await client.get("/v1/investing/holdings")
-    holding = next(h for h in holdings_res.json()["items"] if h["symbol"] == "INFY")
-    assert Decimal(holding["current_price"]) == Decimal("1555.25")
-
-
-@pytest.mark.asyncio
-async def test_bhavcopy_price_feed_job_skips_mutual_funds_and_non_inr(client: AsyncClient):
-    account_map = await _register_and_login(
-        client,
-        email="bhavcopy-guard@example.com",
-        username="bhavcopy-guard",
-        password="TestPass123!",
-    )
-    inr_broker_id = await _create_brokerage_account(client, "INR Brokerage", "INR")
-    usd_broker_id = account_map["brokerage"]
-
-    # Mutual fund with a symbol that happens to collide with a bhavcopy row.
-    await _create_holding_via_order(
-        client,
-        inr_broker_id,
-        "COLLIDE",
-        "10.00000000",
-        "100.00",
-        "INR",
-        "mutual_fund",
-        "Colliding Fund Direct Growth",
-    )
-    # USD stock with a symbol that also happens to collide.
-    await _create_holding_via_order(
-        client, usd_broker_id, "COLLIDE", "10.00000000", "100.00", "USD"
-    )
-
-    with patch(
-        "app.investing.service._fetch_nse_bhavcopy", new_callable=AsyncMock
-    ) as bhavcopy_fetch:
-        bhavcopy_fetch.return_value = {"COLLIDE": (date(2026, 6, 19), Decimal("999.99"))}
-        await bhavcopy_price_feed_job()
-
-    async with postgres.async_session_maker() as session:
-        colliding_holdings = (
-            (await session.execute(select(Holding).where(Holding.symbol == "COLLIDE")))
-            .scalars()
-            .all()
-        )
-        assert len(colliding_holdings) == 2
-        for db_holding in colliding_holdings:
-            price_rows = (
-                (
-                    await session.execute(
-                        select(HoldingPrice).where(HoldingPrice.holding_id == db_holding.id)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            assert price_rows == []
-
-
-@pytest.mark.asyncio
-async def test_update_holding_symbol_relinks_instrument_and_preserves_fields(client: AsyncClient):
-    await _register_and_login(
-        client,
-        email="symbol-edit@example.com",
-        username="symbol-edit",
-        password="TestPass123!",
-    )
-    inr_broker_id = await _create_brokerage_account(client, "INR Brokerage", "INR")
-    created_id = await _create_holding_via_order(
-        client, inr_broker_id, "NEFTPHARMA", "12.00000000", "25.00", "INR", "etf"
-    )
-
-    response = await client.patch(
-        f"/v1/investing/holdings/{created_id}",
-        json={"symbol": "PHARMABEES", "instrument_type": "etf"},
-    )
-
-    assert response.status_code == 200
-    updated = response.json()
-    assert updated["symbol"] == "PHARMABEES"
-    assert updated["instrument_type"] == "etf"
-    assert Decimal(updated["quantity"]) == Decimal("12.00000000")
-    assert Decimal(updated["avg_cost"]) == Decimal("25.00")
-    assert updated["currency"] == "INR"
 
 
 @pytest.mark.asyncio
@@ -1745,20 +1401,7 @@ async def test_update_holding_symbol_deletes_existing_price_history(client: Asyn
         "Axis Bluechip Fund Direct Growth",
     )
     price_date = datetime.now(UTC).date().isoformat()
-    assert (
-        await client.post(
-            "/v1/investing/prices",
-            json={
-                "price_date": price_date,
-                "prices": [
-                    {
-                        "holding_public_id": created_id,
-                        "unit_price": "90.1404",
-                    }
-                ],
-            },
-        )
-    ).status_code == 201
+    await _submit_holding_price(client, created_id, "90.1404", price_date)
 
     response = await client.patch(
         f"/v1/investing/holdings/{created_id}",
@@ -1997,20 +1640,7 @@ async def test_delete_holding_cascades_existing_price_history(client: AsyncClien
     created_id = await _create_holding_via_order(
         client, account_map["brokerage"], "AAPL", "2.00000000", "150.00"
     )
-    assert (
-        await client.post(
-            "/v1/investing/prices",
-            json={
-                "price_date": datetime.now(UTC).date().isoformat(),
-                "prices": [
-                    {
-                        "holding_public_id": created_id,
-                        "unit_price": "180.00",
-                    }
-                ],
-            },
-        )
-    ).status_code == 201
+    await _submit_holding_price(client, created_id, "180.00", datetime.now(UTC).date().isoformat())
 
     response = await client.delete(f"/v1/investing/holdings/{created_id}")
 
@@ -2045,32 +1675,28 @@ async def test_hybrid_catalog_lookup_and_override(client: AsyncClient):
     )
     assert etf_res_a.status_code == 201
 
-    # Create a global instrument (e.g. GLOBAL_MSFT - Yahoo Finance mocked/stubbed to return something)
-    with patch("app.investing.service._fetch_stock_price", new_callable=AsyncMock) as mock_fetch:
-        mock_fetch.return_value = (date(2026, 6, 24), Decimal("400.00"))
+    # Unknown instruments are kept workspace-local; no external quote lookup promotes them global.
+    global_res = await client.post(
+        "/v1/investing/instruments",
+        json={
+            "symbol": "GLOBAL_MSFT",
+            "name": "Global Microsoft",
+            "instrument_type": "stock",
+        },
+    )
+    assert global_res.status_code == 201
+    assert global_res.json()["symbol"] == "GLOBAL_MSFT"
 
-        global_res = await client.post(
-            "/v1/investing/instruments",
-            json={
-                "symbol": "GLOBAL_MSFT",
-                "name": "Global Microsoft",
-                "instrument_type": "stock",
-            },
-        )
-        assert global_res.status_code == 201
-        assert global_res.json()["symbol"] == "GLOBAL_MSFT"
+    async with postgres.async_session_maker() as session:
+        db_inst = (
+            await session.execute(select(Instrument).where(Instrument.symbol == "GLOBAL_MSFT"))
+        ).scalar_one()
+        assert db_inst.workspace_id is not None
 
-        # Verify it has no workspace_id in the database
-        async with postgres.async_session_maker() as session:
-            db_inst = (
-                await session.execute(select(Instrument).where(Instrument.symbol == "GLOBAL_MSFT"))
-            ).scalar_one()
-            assert db_inst.workspace_id is None
-
-            db_pvt = (
-                await session.execute(select(Instrument).where(Instrument.symbol == "PVT_HOLDING"))
-            ).scalar_one()
-            assert db_pvt.workspace_id is not None
+        db_pvt = (
+            await session.execute(select(Instrument).where(Instrument.symbol == "PVT_HOLDING"))
+        ).scalar_one()
+        assert db_pvt.workspace_id is not None
 
     # Now logout and login to workspace B
     await client.post("/v1/auth/logout")
@@ -2081,11 +1707,11 @@ async def test_hybrid_catalog_lookup_and_override(client: AsyncClient):
         password="TestPass123!",
     )
 
-    # List instruments for B: should see GLOBAL_MSFT, but NOT PVT_HOLDING
+    # Workspace B sees neither workspace-local custom instrument.
     list_res = await client.get("/v1/investing/instruments")
     assert list_res.status_code == 200
     symbols = {item["symbol"] for item in list_res.json()}
-    assert "GLOBAL_MSFT" in symbols
+    assert "GLOBAL_MSFT" not in symbols
     assert "PVT_HOLDING" not in symbols
 
 

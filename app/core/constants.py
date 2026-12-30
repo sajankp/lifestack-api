@@ -16,12 +16,12 @@
 #   1005 – export_cleanup_job
 #   1006 – session_cleanup_job
 #   1007 – import_preview_cleanup_job
-#   1008 – bhavcopy_price_feed_job
+#   1008 – retired (NSE bhavcopy price feed, spec-120)
 #   1009 – dashboard_insights_job
 #   1010 – push_delivery_job
 #   1011 – todo_reminder_job
 #   1012 – net_worth_snapshot_job
-#   1013 – investment_closing_prices_job
+#   1013 – retired (automated investment price refresh, spec-120)
 #   1014 – morning_briefing_job
 #   1015 – medication_reminder_job
 #   1016 – kpi_guardrails_job

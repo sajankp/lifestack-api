@@ -2,8 +2,7 @@
 
 ``send_web_push`` is synchronous (pywebpush makes a blocking HTTP call);
 async callers (``push_delivery_job``) wrap it in ``asyncio.to_thread``. Kept
-as a plain module-level function — not a class — so it's patchable in tests
-the same way ``app.investing.service._fetch_stock_price`` is.
+as a plain module-level function — not a class — so it's patchable in tests.
 """
 
 import json

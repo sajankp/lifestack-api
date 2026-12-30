@@ -12,14 +12,12 @@ from sqlalchemy import text
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.application.jobs import (
-    bhavcopy_price_feed_job,
     budget_guardrails_job,
     dashboard_insights_job,
     email_delivery_job,
     export_cleanup_job,
     fx_rate_ingestion_job,
     import_preview_cleanup_job,
-    investment_closing_prices_job,
     job_failure_digest_job,
     job_health_heartbeat_job,
     kpi_guardrails_job,
@@ -168,16 +166,7 @@ def _register_scheduled_jobs():
             hours=settings.BUDGET_GUARDRAILS_INTERVAL_HOURS,
             idempotent=True,
         )
-    # spec-089: deterministic IST-morning window (03:00-05:30 IST =
-    # 21:30-00:00 UTC), fixed (no jitter), ordered by real data
-    # dependencies -- not the calendar order above. Jitter was removed
-    # here because it broke a real ordering guarantee: bhavcopy_price_feed
-    # (the preferred official NSE price source) must precede
-    # investment_closing_prices (Yahoo fallback), and +-60min jitter could
-    # let them race (see a025a1a, the commit that added the jitter this
-    # spec removes). 23:00 UTC is the binding floor for
-    # investment_closing_prices -- ~1h margin past the worst-case (EST)
-    # US market close settle. See docs/specs/spec-089-daily-job-schedule-ist-morning.md.
+    # Remaining jobs use fixed UTC times in the IST-morning window.
     register_daily_job(
         export_cleanup_job,
         job_id="export_cleanup",
@@ -207,18 +196,6 @@ def _register_scheduled_jobs():
         job_id="recurring_transactions",
         hour_utc=settings.RECURRING_TXN_GENERATION_HOUR,
         minute_utc=30,
-    )
-    register_daily_job(
-        bhavcopy_price_feed_job,
-        job_id="bhavcopy_price_feed",
-        hour_utc=22,
-        minute_utc=45,
-    )
-    register_daily_job(
-        investment_closing_prices_job,
-        job_id="investment_closing_prices",
-        hour_utc=23,
-        minute_utc=0,
     )
     register_daily_job(
         net_worth_snapshot_job,

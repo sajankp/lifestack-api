@@ -220,7 +220,6 @@ class Settings(BaseSettings):
 
     # Security reference data (Spec 083): bundled data works fully offline by
     # default; the Yahoo quote/identity API fallback is opt-in.
-    REFERENCE_DATA_API_ENABLED: bool = False
     REFERENCE_DATA_CACHE_STALENESS_DAYS: int = 30
 
     # Export storage hardening (Spec 006)

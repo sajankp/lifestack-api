@@ -37,17 +37,6 @@ from app.tests.integration.test_investing import (
     _submit_holding_price,
 )
 
-
-@pytest.fixture(autouse=True)
-def _no_network_price_lookup(monkeypatch):
-    """Keep instruments/companies workspace-scoped (no live price lookup)."""
-
-    async def _none(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr("app.investing.service._fetch_stock_price", _none)
-
-
 _SNAPSHOT_DATE = date(2026, 11, 1)
 _FETCHED_T1 = "2026-11-01T10:00:00Z"
 _FETCHED_T2 = "2026-11-01T11:00:00Z"

@@ -2,6 +2,10 @@
 **Status:** Implemented
 **Spec ID:** 031
 
+> **Retired:** External price refresh and browser price-entry paths were removed by
+> [spec-120](spec-120-mcp-only-investment-market-data.md). Current and historical prices
+> remain readable; new prices are entered through MCP.
+
 ## Implementation Notes (2026-06-13)
 
 - Implemented `POST /v1/investing/prices/refresh` to fetch latest prices from Yahoo Finance and update

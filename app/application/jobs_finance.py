@@ -1,8 +1,6 @@
 import asyncio
 from datetime import UTC, datetime
-from decimal import Decimal
 
-import httpx
 import structlog
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,7 +9,6 @@ from app.application.company_identity_merge import merge_company_identities
 from app.application.insights import _resolve_primary_user_id
 from app.application.jobs_common import (
     WORKSPACE_EVALUATION_TIMEOUT_SECONDS,
-    _default_retry_policy,
     _job_attr,
     _release_session_advisory_lock,
     run_workspace_job,
@@ -26,17 +23,15 @@ from app.application.workflows import (
 from app.auth.repository import UserRepository
 from app.config import settings
 from app.core.constants import (
-    ADVISORY_LOCK_BHAVCOPY_PRICE_FEED,
     ADVISORY_LOCK_EXPORT_CLEANUP,
     ADVISORY_LOCK_FX_RATE_INGESTION,
-    ADVISORY_LOCK_INVESTMENT_CLOSING_PRICES,
     ADVISORY_LOCK_NET_WORTH_SNAPSHOT,
     ADVISORY_LOCK_RECURRING_TRANSACTIONS,
     ADVISORY_LOCK_WEEKLY_WEALTH_PUSH,
 )
 from app.core.database import postgres
 from app.core.job_failures import record_job_failure, resolve_job_failures
-from app.core.retry import TRANSIENT_JOB_EXCEPTIONS, retry_async
+from app.core.retry import TRANSIENT_JOB_EXCEPTIONS
 from app.finance.period_change import PeriodChangeService, resolve_period_window
 from app.finance.repository import (
     AccountRepository,
@@ -45,14 +40,10 @@ from app.finance.repository import (
     NetWorthSnapshotRepository,
     PeriodChangeRepository,
 )
-from app.investing import service as investing_service
-from app.investing.models import InstrumentType
-from app.investing.performance_service import PerformanceService
 from app.investing.repository import (
     CashBalanceRepository,
     HoldingPriceRepository,
     HoldingRepository,
-    InstrumentRepository,
     PortfolioSnapshotRepository,
 )
 from app.notifications.repository import NotificationRepository
@@ -61,138 +52,6 @@ from app.observability.posthog_client import capture_exception
 from app.platform.models import Workspace
 
 logger = structlog.get_logger(__name__)
-
-INVESTMENT_CLOSING_PRICES_LOCK_KEY = ADVISORY_LOCK_INVESTMENT_CLOSING_PRICES
-
-
-async def investment_closing_prices_job(workspace_id: int | None = None) -> None:
-    """Cache each workspace's latest completed market close once per day.
-
-    Brought under run_workspace_job's session-level advisory lock (was
-    previously the only per-workspace job managing its own per-workspace
-    sessions with no lock at all — two concurrent instances during a rolling
-    deploy could double-write holding_prices for the same close date).
-    """
-
-    async def _process_workspace(session: AsyncSession, workspace: Workspace) -> None:
-        service = PerformanceService(
-            HoldingRepository(session),
-            CashBalanceRepository(session),
-            HoldingPriceRepository(session),
-            PortfolioSnapshotRepository(session),
-            FinanceSettingRepository(session),
-            FxRateRepository(session),
-            InstrumentRepository(session),
-        )
-        updated = await service.refresh_workspace_prices(workspace.id)
-        _job_attr("logger", logger).info(
-            "investment_closing_prices_workspace_completed",
-            workspace_id=workspace.id,
-            updated_symbols=sorted(updated),
-        )
-
-    await run_workspace_job(
-        job_name="investment_closing_prices_job",
-        lock_key=INVESTMENT_CLOSING_PRICES_LOCK_KEY,
-        process_workspace=_process_workspace,
-        workspace_id=workspace_id,
-        retry=_default_retry_policy(),
-        record_failures=True,
-    )
-
-
-# Advisory lock key — see app.core.constants for the full registry
-BHAVCOPY_PRICE_FEED_LOCK_KEY = ADVISORY_LOCK_BHAVCOPY_PRICE_FEED
-
-
-async def bhavcopy_price_feed_job() -> None:
-    """Pre-fill HoldingPrice from NSE's official bhavcopy for INR stock
-    holdings (spec-057), before investment_closing_prices_job's Yahoo-backed
-    refresh runs. That job already skips holdings priced for the expected
-    close date, so a bhavcopy hit here means it never falls through to
-    Yahoo for that symbol; a bhavcopy miss (feed outage, delisted, BSE-only)
-    is unaffected and still gets priced by the existing Yahoo path.
-    """
-    trade_date = investing_service._latest_completed_nse_trading_day(datetime.now(UTC))
-
-    async def _fetch() -> dict:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            return await investing_service._fetch_nse_bhavcopy(client, trade_date)
-
-    fetch_start = datetime.now(UTC)
-    retry = _default_retry_policy()
-    try:
-        bhavcopy = await retry_async(
-            _fetch,
-            attempts=retry.attempts,
-            base_delay_seconds=retry.base_delay_seconds,
-            transient_exceptions=retry.transient_exceptions,
-        )
-    except Exception as exc:
-        _job_attr("logger", logger).error(
-            "bhavcopy_price_feed_fetch_failed", trade_date=trade_date.isoformat(), exc_info=True
-        )
-        capture_exception(exc, job_name="bhavcopy_price_feed_job")
-        async with postgres.async_session_maker() as failure_session:
-            await record_job_failure(
-                failure_session,
-                job_name="bhavcopy_price_feed_job",
-                workspace_id=None,
-                exc=exc,
-                attempts=retry.attempts if isinstance(exc, retry.transient_exceptions) else 1,
-                first_failed_at=fetch_start,
-            )
-        return
-
-    async with postgres.async_session_maker() as resolve_session:
-        await resolve_job_failures(
-            resolve_session, job_name="bhavcopy_price_feed_job", workspace_id=None
-        )
-
-    if not bhavcopy:
-        _job_attr("logger", logger).info(
-            "bhavcopy_price_feed_no_data", trade_date=trade_date.isoformat()
-        )
-        return
-
-    async def _process_workspace(session: AsyncSession, workspace: Workspace) -> None:
-        holding_repo = HoldingRepository(session)
-        holdings = await holding_repo.get_all_rows(workspace.id, limit=10000, offset=0)
-        if not holdings:
-            return
-
-        instrument_repo = InstrumentRepository(session)
-        instruments = await instrument_repo.get_by_ids([
-            h.instrument_id for h in holdings if h.instrument_id
-        ])
-
-        to_price: list[tuple[int, Decimal]] = []
-        for holding in holdings:
-            if holding.id is None or holding.currency.upper().strip() != "INR":
-                continue
-            instrument = instruments.get(holding.instrument_id)
-            kind = instrument.instrument_type if instrument else InstrumentType.stock.value
-            if kind == InstrumentType.mutual_fund.value:
-                continue
-            match = bhavcopy.get(holding.symbol.upper().strip())
-            if match is None:
-                continue
-            _, close = match
-            to_price.append((holding.id, close))
-
-        if to_price:
-            price_repo = HoldingPriceRepository(session)
-            await price_repo.bulk_upsert_prices(
-                workspace.id, trade_date, to_price, source="bhavcopy"
-            )
-
-    await run_workspace_job(
-        job_name="bhavcopy_price_feed_job",
-        lock_key=BHAVCOPY_PRICE_FEED_LOCK_KEY,
-        process_workspace=_process_workspace,
-        record_failures=True,
-    )
-
 
 RECURRING_TRANSACTIONS_LOCK_KEY = ADVISORY_LOCK_RECURRING_TRANSACTIONS
 
@@ -403,13 +262,11 @@ async def net_worth_snapshot_job(workspace_id: int | None = None) -> None:
     async def _process_workspace(session: AsyncSession, workspace: Workspace) -> None:
         from app.finance.repository import (  # noqa: PLC0415
             CurrencyRepository,
-            FinanceSettingRepository,
             FxRateRepository,
             NetWorthSnapshotRepository,
         )
         from app.finance.service import AccountService, NetWorthService  # noqa: PLC0415
         from app.investing.performance_service import InvestingSummaryService  # noqa: PLC0415
-        from app.investing.repository import CashBalanceRepository  # noqa: PLC0415
 
         account_repo = AccountRepository(session)
         currency_repo = CurrencyRepository(session)
@@ -422,12 +279,6 @@ async def net_worth_snapshot_job(workspace_id: int | None = None) -> None:
             account_repository=account_repo,
             currency_repository=currency_repo,
             setting_repository=setting_repo,
-        )
-
-        from app.investing.repository import (  # noqa: PLC0415
-            HoldingPriceRepository,
-            HoldingRepository,
-            PortfolioSnapshotRepository,
         )
 
         holding_repo = HoldingRepository(session)

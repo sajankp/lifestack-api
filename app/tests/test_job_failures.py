@@ -85,7 +85,7 @@ async def test_record_job_failure_writes_workspace_scoped_row(
     async with postgres.async_session_maker() as session:
         await record_job_failure(
             session,
-            job_name="investment_closing_prices_job",
+            job_name="recurring_transactions_job",
             workspace_id=801,
             exc=RuntimeError("boom"),
             attempts=1,
@@ -95,7 +95,7 @@ async def test_record_job_failure_writes_workspace_scoped_row(
         rows = (
             (
                 await session.execute(
-                    select(JobFailure).where(JobFailure.job_name == "investment_closing_prices_job")
+                    select(JobFailure).where(JobFailure.job_name == "recurring_transactions_job")
                 )
             )
             .scalars()
@@ -114,7 +114,7 @@ async def test_auto_resolve_only_touches_matching_open_rows(
         async with session.begin():
             session.add(
                 JobFailure(
-                    job_name="investment_closing_prices_job",
+                    job_name="recurring_transactions_job",
                     workspace_id=801,
                     error_type="RuntimeError",
                     error_message="boom",
@@ -124,7 +124,7 @@ async def test_auto_resolve_only_touches_matching_open_rows(
             )
             session.add(
                 JobFailure(
-                    job_name="investment_closing_prices_job",
+                    job_name="recurring_transactions_job",
                     workspace_id=802,
                     error_type="RuntimeError",
                     error_message="boom",
@@ -143,15 +143,13 @@ async def test_auto_resolve_only_touches_matching_open_rows(
                 )
             )
 
-        await resolve_job_failures(
-            session, job_name="investment_closing_prices_job", workspace_id=801
-        )
+        await resolve_job_failures(session, job_name="recurring_transactions_job", workspace_id=801)
 
         rows = (await session.execute(select(JobFailure).order_by(JobFailure.id))).scalars().all()
 
     by_workspace = {(r.job_name, r.workspace_id): r.resolved_at for r in rows}
-    assert by_workspace[("investment_closing_prices_job", 801)] is not None
-    assert by_workspace[("investment_closing_prices_job", 802)] is None
+    assert by_workspace[("recurring_transactions_job", 801)] is not None
+    assert by_workspace[("recurring_transactions_job", 802)] is None
     assert by_workspace[("fx_rate_ingestion_job", None)] is None
 
 

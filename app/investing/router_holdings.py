@@ -41,11 +41,9 @@ from app.investing.schemas import (
     ExposureAnalyticsResponse,
     HoldingComplianceResponse,
     HoldingComplianceUpsert,
-    HoldingPriceBulkCreate,
     HoldingResponse,
     HoldingUpdate,
     InstrumentConstituentResponse,
-    InstrumentConstituentUpsert,
     InstrumentCreate,
     InstrumentResponse,
     InstrumentUpdate,
@@ -341,9 +339,9 @@ async def resolve_reference_security(
     exchange: str | None = None,
     type: str | None = Query(default=None, alias="type"),  # noqa: A002 - matches spec's ?type= param
 ):
-    """Bundled-first, then (opt-in) Yahoo-API-fallback identifier lookup
-    (spec-083 §5.4). Used by import validation and inline UI confirmation —
-    an "unresolved" result is informational, never a 4xx.
+    """Resolve identifiers from the bundled security catalog.
+
+    An unresolved result is informational, never a 4xx.
     """
     match, identifier_status = await resolve_service.resolve(
         isin=isin, ticker=ticker, exchange=exchange, security_type=type
@@ -367,25 +365,6 @@ async def get_instrument_constituents(
 ):
     as_of_date = date.fromisoformat(as_of)
     return await constituent_service.get_constituents(workspace_id, instrument_id, as_of_date)
-
-
-@router.post(
-    "/instruments/{instrument_id}/constituents",
-    response_model=list[InstrumentConstituentResponse],
-    status_code=status.HTTP_201_CREATED,
-)
-async def upsert_instrument_constituents(
-    instrument_id: uuid.UUID,
-    payload: InstrumentConstituentUpsert,
-    constituent_service: Annotated[ConstituentService, Depends(get_investing_constituent_service)],
-    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
-    _user: Annotated[dict, Depends(get_current_user)],
-    _role: Annotated[object, Depends(require_min_role("member"))],
-):
-    await constituent_service.upsert_constituents(workspace_id, instrument_id, payload)
-    return await constituent_service.get_constituents(
-        workspace_id=workspace_id, instrument_public_id=instrument_id, as_of=payload.as_of_date
-    )
 
 
 @router.get("/analytics/exposure", response_model=ExposureAnalyticsResponse)
@@ -431,52 +410,6 @@ async def get_portfolio_allocation(
     percentages sum to 100% including that bucket.
     """
     return await performance_service.get_allocation_breakdown(workspace_id, as_of, lookthrough)
-
-
-@router.post("/prices", status_code=status.HTTP_201_CREATED)
-async def submit_prices(
-    payload: HoldingPriceBulkCreate,
-    performance_service: Annotated[PerformanceService, Depends(get_investing_performance_service)],
-    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
-    _user: Annotated[dict, Depends(get_current_user)],
-    _role: Annotated[object, Depends(require_min_role("member"))],
-):
-    await performance_service.submit_prices(workspace_id, payload)
-    return {"ok": True}
-
-
-@router.post("/prices/refresh", status_code=status.HTTP_200_OK)
-async def refresh_prices(
-    performance_service: Annotated[PerformanceService, Depends(get_investing_performance_service)],
-    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
-    user: Annotated[dict, Depends(get_current_user)],
-    audit_logger: Annotated[AuditLogger, Depends(get_audit_logger)],
-    _role: Annotated[object, Depends(require_min_role("member"))],
-):
-    prices = await performance_service.refresh_workspace_prices(workspace_id)
-
-    if prices:
-        price_details = {sym: str(price) for sym, price in prices.items()}
-        await audit_logger.log(
-            workspace_id=workspace_id,
-            actor_id=user["id"],
-            action="holding_prices_submitted",
-            module="investing",
-            entity_type="holding_price",
-            entity_id=0,
-            details={
-                "entity_public_id": str(uuid.UUID(int=0)),
-                "before": None,
-                "after": {
-                    "prices": price_details,
-                    "source": "api",
-                },
-                "changed_fields": ["prices"],
-                "prices": price_details,
-                "source": "api",
-            },
-        )
-    return {"updated": list(prices.keys())}
 
 
 @router.get("/performance/summary", response_model=PerformanceSummaryResponse)

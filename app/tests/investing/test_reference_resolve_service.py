@@ -1,5 +1,5 @@
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -63,57 +63,23 @@ class TestReferenceResolveService:
         assert status == "ambiguous"
         assert match is None
 
-    async def test_unresolved_when_nothing_matches_and_api_disabled(self):
+    async def test_unresolved_when_nothing_matches_in_bundled_catalog(self):
         repo = AsyncMock()
         repo.get_by_ticker_exchange.return_value = None
         repo.list_by_ticker.return_value = []
         service = ReferenceResolveService(repo)
 
-        with patch("app.investing.reference_resolve_service.settings") as mock_settings:
-            mock_settings.REFERENCE_DATA_API_ENABLED = False
-            match, status = await service.resolve(ticker="NOPE")
+        match, status = await service.resolve(ticker="NOPE")
 
         assert status == "unresolved"
         assert match is None
-
-    async def test_api_fallback_caches_result_when_enabled(self):
-        repo = AsyncMock()
-        repo.get_by_ticker_exchange.return_value = None
-        repo.list_by_ticker.return_value = []
-        cached = _security(ticker="NEWCO", name="New Co")
-        repo.upsert.return_value = cached
-        service = ReferenceResolveService(repo)
-
-        identity = {
-            "ticker": "NEWCO",
-            "name": "New Co",
-            "exchange": "NASDAQ",
-            "country_code": None,
-            "security_type": "stock",
-        }
-        with (
-            patch("app.investing.reference_resolve_service.settings") as mock_settings,
-            patch(
-                "app.investing.reference_resolve_service.fetch_yahoo_identity",
-                return_value=identity,
-            ),
-        ):
-            mock_settings.REFERENCE_DATA_API_ENABLED = True
-            match, status = await service.resolve(ticker="NEWCO")
-
-        assert status == "resolved"
-        assert match is cached
-        repo.upsert.assert_awaited_once()
-        upserted = repo.upsert.await_args.args[0]
-        assert upserted.source == "api:yahoo"
+        repo.upsert.assert_not_awaited()
 
     async def test_no_identifiers_given_is_unresolved(self):
         repo = AsyncMock()
         service = ReferenceResolveService(repo)
 
-        with patch("app.investing.reference_resolve_service.settings") as mock_settings:
-            mock_settings.REFERENCE_DATA_API_ENABLED = False
-            match, status = await service.resolve()
+        match, status = await service.resolve()
 
         assert status == "unresolved"
         assert match is None

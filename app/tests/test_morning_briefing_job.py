@@ -79,7 +79,7 @@ async def test_morning_briefing_job_skips_when_lock_held(
     override_database_url, test_database_engine
 ):
     """A second concurrent instance must skip, not double-write the
-    briefing notification (same regression class as investment_closing_prices_job)."""
+    briefing notification (same regression class as other background jobs)."""
     async with postgres.async_session_maker() as session, session.begin():
         await _seed_workspace(session, 603, 3, "briefing_job3@example.com", "briefing_job3")
         session.add(

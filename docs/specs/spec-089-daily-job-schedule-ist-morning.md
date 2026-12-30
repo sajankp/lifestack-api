@@ -2,6 +2,7 @@
 
 **Created:** 2026-07-19
 **Status:** Implemented (2026-07-21)
+**Update:** The investment price jobs in the original schedule were retired by spec-120; the remaining job times are unchanged.
 **Depends on / supersedes:** the daily-job schedule + `register_daily_job_staggered` jitter added in
 `a025a1a` ("stagger clustered daily jobs"). **Supersedes spec-088's digest/heartbeat times** (moved
 earlier to match the new window — see §Interaction). Preserves the api#119 advisory-lock design.

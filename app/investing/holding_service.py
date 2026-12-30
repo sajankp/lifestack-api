@@ -7,10 +7,6 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from app.imports.models import ImportBatch
 
-import sys
-
-import httpx
-
 from app.core.audit import AuditLogger, snapshot_columns
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.core.pagination import DEFAULT_LIMIT
@@ -20,7 +16,6 @@ from app.finance.repository import (
     CurrencyRepository,
 )
 from app.imports.repository import ImportRepository
-from app.investing.market_data_service import _fetch_stock_price
 from app.investing.models import (
     CashBalance,
     Company,
@@ -31,6 +26,7 @@ from app.investing.models import (
 from app.investing.repository import (
     CashBalanceRepository,
     CompanyRepository,
+    HoldingComplianceRepository,
     HoldingPriceRepository,
     HoldingRepository,
     InstrumentRepository,
@@ -44,15 +40,8 @@ from app.investing.schemas import (
     HoldingResponse,
     HoldingUpdate,
 )
+from app.investing.theme_repository import HoldingThemeTagRepository
 from app.spending.response_helpers import source_metadata_response
-
-
-def _resolve_stock_price_fetcher():
-    facade = sys.modules.get("app.investing.service")
-    if facade is not None and hasattr(facade, "_fetch_stock_price"):
-        return facade._fetch_stock_price
-    return _fetch_stock_price
-
 
 MONEY_QUANT = Decimal("0.01")
 
@@ -133,16 +122,7 @@ class HoldingService:
                 instrument = await self.instrument_repo.save(instrument)
             return instrument
 
-        # If not found, check via Yahoo Finance
         target_workspace_id = workspace_id
-        try:
-            async with httpx.AsyncClient() as client:
-                price_info = await _resolve_stock_price_fetcher()(client, symbol)
-                if price_info is not None:
-                    target_workspace_id = None
-        except Exception:
-            # Fallback to workspace-scoped instrument on external API failure
-            pass
 
         company: Company | None = None
         if self.company_repo is not None and instrument_type == InstrumentType.stock:
@@ -245,6 +225,16 @@ class HoldingService:
         instrument_type_cache = await self._build_instrument_type_cache(workspace_id, holdings)
 
         holding_ids = [h.id for h in holdings if h.id is not None]
+        theme_rows = await HoldingThemeTagRepository(self.repository.session).list_for_holdings(
+            workspace_id, holding_ids
+        )
+        theme_tags_by_holding: dict[int, list[str]] = {}
+        for tag in theme_rows:
+            theme_tags_by_holding.setdefault(tag.holding_id, []).append(tag.theme)
+        compliance_by_holding = await HoldingComplianceRepository(
+            self.repository.session
+        ).get_by_holdings(workspace_id, holding_ids)
+
         today = datetime.now(UTC).date()
         latest_prices = {}
         if self.holding_price_repo is not None:
@@ -266,6 +256,9 @@ class HoldingService:
             data["source_metadata"] = source_metadata_response(
                 h.source_type, h.source_ref, import_cache.get(h.source_import_id)
             )
+            data["theme_tags"] = theme_tags_by_holding.get(h.id, []) if h.id is not None else []
+            compliance = compliance_by_holding.get(h.id) if h.id is not None else None
+            data["halal_verdict"] = compliance.verdict if compliance is not None else None
 
             price_row = latest_prices.get(h.id) if h.id is not None else None
             unit_price = price_row.unit_price if price_row is not None else None

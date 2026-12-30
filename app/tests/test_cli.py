@@ -204,21 +204,6 @@ async def test_cli_runner_job_failure_digest():
 
 
 @pytest.mark.asyncio
-async def test_cli_runner_investment_closing_prices_with_workspace_id():
-    mock_job = AsyncMock()
-    with (
-        patch.dict("app.cli.run.JOBS", {"investment_closing_prices": mock_job}),
-        patch.object(
-            sys,
-            "argv",
-            ["run.py", "investment_closing_prices", "--workspace-id", "789"],
-        ),
-    ):
-        await main()
-        mock_job.assert_called_once_with(workspace_id=789)
-
-
-@pytest.mark.asyncio
 async def test_cli_runner_todo_reminder():
     mock_job = AsyncMock()
     with (

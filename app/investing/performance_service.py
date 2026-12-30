@@ -1,15 +1,5 @@
-"""Portfolio valuation, performance snapshots, and summary aggregation.
+"""Portfolio valuation, performance snapshots, and summary aggregation."""
 
-Split out of ``app/investing/service.py`` (chore/split-investing-service) —
-pure move, no behavior change. External market-data fetch helpers
-(``_fetch_stock_price``, ``_fetch_all_amfi_navs``, etc.) stay defined in
-``app.investing.service`` since ``HoldingService``/``InstrumentService``
-there need them too; this module calls them via the module reference (not
-``from ... import``) so ``unittest.mock.patch("app.investing.service.
-_fetch_stock_price", ...)`` in existing tests keeps working unchanged.
-"""
-
-import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -17,7 +7,6 @@ from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import httpx
 from sqlalchemy import select
 
 from app.core.currency import (
@@ -32,7 +21,7 @@ from app.core.currency import (
 from app.core.currency import (
     fx_rates_used as _fx_rates_used,
 )
-from app.core.exceptions import NotFoundError, ValidationError
+from app.core.exceptions import ValidationError
 from app.finance.models import Account, FxRate, TransferModule
 from app.finance.repository import (
     AccountRepository,
@@ -40,13 +29,11 @@ from app.finance.repository import (
     FinanceSettingRepository,
     FxRateRepository,
 )
-from app.investing import service as core_service
 from app.investing.models import (
     CashBalance,
     Company,
     Dividend,
     Instrument,
-    InstrumentType,
     PortfolioSnapshot,
 )
 from app.investing.repository import (
@@ -55,13 +42,11 @@ from app.investing.repository import (
     HoldingRepository,
     InstrumentRepository,
     PortfolioSnapshotRepository,
-    ReferenceSecurityRepository,
 )
 from app.investing.schemas import (
     AssetClassAllocationItem,
     DividendHistoryResponse,
     FundCoverageItem,
-    HoldingPriceBulkCreate,
     InvestingSummaryResponse,
     MonthlyDividendPoint,
     PerformanceHistoryPoint,
@@ -104,159 +89,6 @@ class PerformanceService:
         self.instrument_repo = instrument_repo
         self.account_repo = account_repo
         self.analytics_service = analytics_service
-
-    async def refresh_workspace_prices(self, workspace_id: int) -> dict[str, Decimal]:
-        holdings = await self.holding_repo.get_all_rows(workspace_id, limit=10000, offset=0)
-        if not holdings:
-            return {}
-
-        expected_close_date = core_service._latest_completed_market_close(datetime.now(UTC))
-        holding_ids = [holding.id for holding in holdings if holding.id is not None]
-        if not holding_ids:
-            return {}
-        latest_prices = await self.holding_price_repo.latest_prices_on_or_before_bulk(
-            workspace_id, holding_ids, expected_close_date
-        )
-        holdings_to_fetch = [
-            holding
-            for holding in holdings
-            if holding.id is not None
-            and not (
-                (latest := latest_prices.get(holding.id))
-                and (
-                    latest.price_date == expected_close_date
-                    or (
-                        latest.source == "api"
-                        and latest.created_at.astimezone(UTC).date() == expected_close_date
-                    )
-                )
-            )
-        ]
-        if not holdings_to_fetch:
-            return {}
-
-        instruments = (
-            await self.instrument_repo.get_by_ids([
-                holding.instrument_id for holding in holdings_to_fetch if holding.instrument_id
-            ])
-            if self.instrument_repo is not None
-            else {}
-        )
-        unique_keys = sorted({
-            (
-                h.symbol.upper().strip(),
-                h.currency.upper().strip(),
-                instruments[h.instrument_id].instrument_type
-                if h.instrument_id in instruments
-                else InstrumentType.stock.value,
-            )
-            for h in holdings_to_fetch
-        })
-        sem = asyncio.Semaphore(5)
-
-        # Pre-resolve AMFI codes sequentially on the shared AsyncSession before
-        # running HTTP fetches concurrently under asyncio.gather().
-        mf_symbols = sorted({
-            sym
-            for sym, curr, kind in unique_keys
-            if kind == InstrumentType.mutual_fund.value and curr == "INR"
-        })
-        amfi_codes: dict[str, str | None] = {
-            sym: await self._resolve_amfi_code(sym) for sym in mf_symbols
-        }
-
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            amfi_navs = (
-                await core_service._fetch_all_amfi_navs(client) if any(amfi_codes.values()) else {}
-            )
-
-            async def throttled_fetch(
-                sym: str, curr: str, instrument_type: str
-            ) -> tuple[date, Decimal] | None:
-                async with sem:
-                    if instrument_type == InstrumentType.mutual_fund.value and curr == "INR":
-                        code = amfi_codes.get(sym)
-                        if code is None:
-                            return None
-                        return core_service._get_amfi_nav(code, amfi_navs)
-                    return await core_service._fetch_stock_price(client, sym, curr)
-
-            tasks = [throttled_fetch(sym, curr, kind) for sym, curr, kind in unique_keys]
-            results = await asyncio.gather(*tasks)
-
-        price_map = {
-            (sym, curr, kind): close
-            for (sym, curr, kind), close in zip(unique_keys, results, strict=False)
-            if close is not None
-        }
-
-        prices_updated = {}
-        if price_map:
-            for h in holdings_to_fetch:
-                if h.id is not None:
-                    sym = h.symbol.upper().strip()
-                    curr = h.currency.upper().strip()
-                    kind = (
-                        instruments[h.instrument_id].instrument_type
-                        if h.instrument_id in instruments
-                        else InstrumentType.stock.value
-                    )
-                    close = price_map.get((sym, curr, kind))
-                    if close is not None:
-                        if isinstance(close, tuple):
-                            price_date, price = close
-                        else:
-                            # Compatibility for injected providers that return only a price.
-                            price_date, price = expected_close_date, close
-                        await self.holding_price_repo.upsert_price(
-                            workspace_id=workspace_id,
-                            holding_id=h.id,
-                            price_date=price_date,
-                            unit_price=price,
-                            source="api",
-                        )
-                        prices_updated[sym] = price
-            await self.snapshot_repo.delete_for_date(workspace_id, expected_close_date)
-
-        return prices_updated
-
-    async def _resolve_amfi_code(self, sym: str) -> str | None:
-        """Resolve an MF holding's symbol to an AMFI scheme code.
-
-        Symbols that are already AMFI scheme codes (all digits, e.g. Groww's
-        ``122639``) are used as-is. Anything else (a CAMS folio, an ISIN, a
-        scheme name) is resolved against ``reference_securities`` by ticker or
-        ISIN and that row's ``amfi_code`` is used -- so a missing AMFI code
-        mapping never silently skips a fund's NAV refresh.
-        """
-        if sym.isdigit():
-            return sym
-        repo = ReferenceSecurityRepository(self.holding_price_repo.session)
-        row = await repo.get_by_ticker_exchange(sym, None)
-        if row is not None and row.amfi_code:
-            return row.amfi_code
-        row = await repo.get_by_isin(sym)
-        if row is not None and row.amfi_code:
-            return row.amfi_code
-        return None
-
-    async def submit_prices(self, workspace_id: int, payload: HoldingPriceBulkCreate) -> None:
-        holdings = await self.holding_repo.get_all_rows(workspace_id, limit=10000, offset=0)
-        by_public = {h.public_id: h for h in holdings}
-        prices_to_upsert: list[tuple[int, object]] = []
-        for item in payload.prices:
-            holding = by_public.get(item.holding_public_id)
-            if holding is None or holding.id is None:
-                raise NotFoundError(detail=f"Holding with id {item.holding_public_id} not found")
-            prices_to_upsert.append((holding.id, item.unit_price))
-        await self.holding_price_repo.bulk_upsert_prices(
-            workspace_id=workspace_id,
-            price_date=payload.price_date,
-            prices=prices_to_upsert,
-            source="manual",
-        )
-        if payload.price_date == datetime.now(UTC).date():
-            await self.snapshot_repo.delete_for_date(workspace_id, payload.price_date)
 
     async def create_snapshot(self, workspace_id: int, snapshot_date: date) -> None:
         holdings = await self.holding_repo.get_all_rows(workspace_id, limit=10000, offset=0)

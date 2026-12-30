@@ -67,7 +67,7 @@ async def test_digest_sends_one_email_and_one_notification_and_stamps_notified(
 ):
     monkeypatch.setattr(settings, "OWNER_ALERT_EMAIL", "owner@example.com")
     await _seed_failure("fx_rate_ingestion_job")
-    await _seed_failure("investment_closing_prices_job", workspace_id=901)
+    await _seed_failure("recurring_transactions_job", workspace_id=901)
 
     email_mock = AsyncMock(return_value=EmailResult(success=True))
     with patch("app.application.jobs.send_email", new=email_mock):
