@@ -1887,6 +1887,35 @@ async def test_orders_search_matches_symbol_and_instrument_name(client: AsyncCli
 
 
 @pytest.mark.asyncio
+async def test_orders_account_filter_is_applied_before_pagination(client: AsyncClient):
+    account_map = await _register_and_login(
+        client,
+        email="orders-account-filter@example.com",
+        username="orders-account-filter",
+        password="TestPass123!",
+    )
+    await _create_holding_via_order(
+        client, account_map["brokerage"], "NVDA", "1.00000000", "100.00"
+    )
+
+    matching = await client.get(
+        "/v1/investing/orders",
+        params={"account_id": account_map["brokerage"], "limit": 1, "offset": 0},
+    )
+    assert matching.status_code == 200
+    assert matching.json()["total"] == 1
+    assert matching.json()["items"][0]["symbol"] == "NVDA"
+
+    no_match = await client.get(
+        "/v1/investing/orders",
+        params={"account_id": str(uuid.uuid4()), "limit": 1, "offset": 0},
+    )
+    assert no_match.status_code == 200
+    assert no_match.json()["total"] == 0
+    assert no_match.json()["items"] == []
+
+
+@pytest.mark.asyncio
 async def test_net_worth_lists_brokerage_cash_accounts(client: AsyncClient):
     account_map = await _register_and_login(
         client,
