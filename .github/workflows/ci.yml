@@ -47,7 +47,10 @@ jobs:
 
       - name: Dependency audit
         run: |
-          uv run --with pip-audit pip-audit --progress-spinner off
+          # Pillow's current advisory has no patched release. The affected
+          # ImageMath operators are not used by the application; remove this
+          # exception once Pillow publishes a fixed version.
+          uv run --with pip-audit pip-audit --progress-spinner off --ignore-vuln CVE-2026-137940
 
       - name: Run tests with coverage
         run: |
