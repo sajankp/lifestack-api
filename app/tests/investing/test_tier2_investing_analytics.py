@@ -141,6 +141,57 @@ async def test_allocation_breakdown_calculation():
 
 
 @pytest.mark.asyncio
+async def test_lookthrough_allocation_preserves_allocation_and_sector_warnings():
+    holding = Holding(
+        id=1,
+        workspace_id=1,
+        account_id=10,
+        instrument_id=101,
+        symbol="AAPL",
+        quantity=Decimal("1"),
+        cost_basis=Decimal("100.00"),
+        avg_cost=Decimal("100.00"),
+        currency="USD",
+    )
+    holding_repo = MagicMock()
+    holding_repo.get_all_rows = AsyncMock(return_value=[holding])
+    empty_company_result = MagicMock()
+    empty_company_result.scalars.return_value.all.return_value = []
+    holding_repo.session.execute = AsyncMock(return_value=empty_company_result)
+    cash_repo = MagicMock()
+    cash_repo.get_latest_per_account_currency = AsyncMock(return_value=[])
+    holding_price_repo = MagicMock()
+    holding_price_repo.latest_prices_on_or_before_bulk = AsyncMock(return_value={})
+    instrument = Instrument(
+        id=101,
+        workspace_id=1,
+        symbol="AAPL",
+        name="Apple",
+        instrument_type=InstrumentType.stock,
+        company_id=201,
+    )
+    instrument_repo = MagicMock()
+    instrument_repo.get_by_ids = AsyncMock(return_value={101: instrument})
+    analytics_service = MagicMock()
+    analytics_service.sector_allocation = AsyncMock(
+        return_value={"sectors": [], "fund_coverage": [], "warnings": ["Sector data incomplete"]}
+    )
+    service = PerformanceService(
+        holding_repo=holding_repo,
+        cash_repo=cash_repo,
+        holding_price_repo=holding_price_repo,
+        snapshot_repo=MagicMock(),
+        instrument_repo=instrument_repo,
+        analytics_service=analytics_service,
+    )
+
+    response = await service.get_allocation_breakdown(1, date(2026, 12, 1), lookthrough=True)
+
+    assert any("No market price" in warning for warning in response.warnings)
+    assert "Sector data incomplete" in response.warnings
+
+
+@pytest.mark.asyncio
 async def test_dividend_history_aggregation():
     holding_repo = MagicMock()
     holding_repo.session = AsyncMock()
