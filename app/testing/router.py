@@ -18,6 +18,7 @@ from app.core.dependencies import (
     get_current_workspace_id,
     get_db_session,
     get_finance_fx_rate_service,
+    get_investing_constituent_service,
     get_investing_portfolio_report_service,
     get_measurement_service,
     get_workspace_repo,
@@ -28,7 +29,8 @@ from app.finance.schemas import FxRateUpsert
 from app.finance.service import FxRateService
 from app.health.measurements.service import MeasurementService
 from app.investing.models import Holding, HoldingPrice
-from app.investing.service import PortfolioReportService
+from app.investing.schemas import InstrumentConstituentUpsert
+from app.investing.service import ConstituentService, PortfolioReportService
 from app.notifications.repository import NotificationRepository
 from app.notifications.service import NotificationService
 from app.platform.repository import WorkspaceRepository
@@ -85,6 +87,10 @@ class HoldingPriceSeedItem(BaseModel):
 class HoldingPricesSeedRequest(BaseModel):
     price_date: date
     prices: list[HoldingPriceSeedItem] = Field(..., min_length=1)
+
+
+class ConstituentSnapshotSeedRequest(InstrumentConstituentUpsert):
+    instrument_public_id: uuid.UUID
 
 
 class PortfolioReportSeedRequest(BaseModel):
@@ -201,6 +207,25 @@ async def seed_holding_prices(
     ])
     await session.flush()
     return WorkflowRunResponse(generated_count=len(payload.prices))
+
+
+@router.post("/constituent-snapshots", response_model=WorkflowRunResponse)
+async def seed_constituent_snapshot(
+    payload: ConstituentSnapshotSeedRequest,
+    _user: Annotated[dict, Depends(get_current_user)],
+    _role: Annotated[object, Depends(require_min_role("owner"))],
+    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
+    service: Annotated[ConstituentService, Depends(get_investing_constituent_service)],
+) -> WorkflowRunResponse:
+    """Seed synthetic constituent data for an isolated E2E workspace only."""
+    await service.upsert_constituents(
+        workspace_id,
+        payload.instrument_public_id,
+        InstrumentConstituentUpsert.model_validate(
+            payload.model_dump(exclude={"instrument_public_id"})
+        ),
+    )
+    return WorkflowRunResponse(generated_count=len(payload.constituents))
 
 
 @router.post("/fx-rates", response_model=WorkflowRunResponse)
