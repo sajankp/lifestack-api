@@ -217,12 +217,22 @@ class RecurringTransactionService:
             raise ValidationError(
                 detail="Invalid frequency. Use daily, weekly, monthly, or yearly."
             )
+        if "anchor_date" in update_data and update_data["anchor_date"] is None:
+            raise ValidationError(detail="anchor_date cannot be null")
+        new_anchor = update_data.get("anchor_date", recurring.anchor_date)
         new_end = update_data.get("end_date", recurring.end_date)
-        if new_end and new_end < recurring.anchor_date:
+        if new_end and new_end < new_anchor:
             raise ValidationError(detail="end_date cannot be before anchor_date")
         schedule_changed = any(
-            key in update_data
-            for key in ("frequency", "interval", "monthly_mode", "by_weekday", "by_ordinal")
+            key in update_data and update_data[key] != getattr(recurring, key)
+            for key in (
+                "anchor_date",
+                "frequency",
+                "interval",
+                "monthly_mode",
+                "by_weekday",
+                "by_ordinal",
+            )
         )
         for key, value in update_data.items():
             setattr(recurring, key, value)
