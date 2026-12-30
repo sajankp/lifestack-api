@@ -939,7 +939,7 @@ async def test_investing_lookthrough_exposure_and_overlap(client: AsyncClient):
     exposure = exposure_res.json()
     assert exposure["analysis_status"] == "complete"
     assert exposure["valuation_basis"] == "market_value"
-    assert exposure["snapshot_coverage"] == "1"
+    assert Decimal(exposure["snapshot_coverage"]) == Decimal("1")
     assert Decimal(exposure["total_direct_exposure"]) == Decimal("400")
     assert Decimal(exposure["total_lookthrough_exposure"]) == Decimal("1600")
     assert len(exposure["exposure"]) >= 2
