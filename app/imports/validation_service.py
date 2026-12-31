@@ -310,6 +310,10 @@ class ImportValidationMixin:
         return mapping
 
     def template_csv(self, module: ImportModule) -> str:
+        if module == ImportModule.investing_constituents:
+            raise ValidationError(
+                detail="Constituent snapshots are managed through the MCP write tool; CSV imports are retired"
+            )
         if module == ImportModule.investing_cams_cas:
             raise ValidationError(
                 detail="CAMS CAS imports do not use a CSV template — upload the "
@@ -538,6 +542,10 @@ class ImportValidationMixin:
         target_account_id: uuid.UUID | None = None,
         date_format: str | None = None,
     ) -> tuple[ImportBatch, str]:
+        if module == ImportModule.investing_constituents:
+            raise ValidationError(
+                detail="Constituent snapshots are managed through the MCP write tool; CSV imports are retired"
+            )
         if module == ImportModule.investing_holdings:
             raise ValidationError(detail="investing-holdings imports are no longer supported")
         if not upload.filename:

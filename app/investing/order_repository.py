@@ -96,6 +96,8 @@ class InvestingOrderRepository(BaseRepository[InvestingOrder]):
         account_id: int | None = None,
         order_type: str | None = None,
         search: str | None = None,
+        sort_by: str = "occurred_at",
+        sort_dir: str = "desc",
     ) -> tuple[Sequence[InvestingOrder], int]:
         base = select(InvestingOrder).where(InvestingOrder.workspace_id == workspace_id)
         if symbol is not None:
@@ -114,11 +116,11 @@ class InvestingOrderRepository(BaseRepository[InvestingOrder]):
         total = (
             await self.session.execute(select(func.count()).select_from(base.subquery()))
         ).scalar_one()
+        sort_column = InvestingOrder.symbol if sort_by == "symbol" else InvestingOrder.occurred_at
+        primary_sort = sort_column.asc() if sort_dir == "asc" else sort_column.desc()
+        id_sort = InvestingOrder.id.asc() if sort_dir == "asc" else InvestingOrder.id.desc()
         result = await self.session.execute(
-            base
-            .order_by(InvestingOrder.occurred_at.desc(), InvestingOrder.id.desc())
-            .limit(limit)
-            .offset(offset)
+            base.order_by(primary_sort, id_sort).limit(limit).offset(offset)
         )
         return result.scalars().all(), total
 

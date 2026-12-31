@@ -18,6 +18,7 @@ from app.core.dependencies import (
     get_current_workspace_id,
     get_db_session,
     get_finance_fx_rate_service,
+    get_investing_constituent_service,
     get_investing_portfolio_report_service,
     get_measurement_service,
     get_workspace_repo,
@@ -27,7 +28,9 @@ from app.core.exceptions import NotFoundError, ValidationError
 from app.finance.schemas import FxRateUpsert
 from app.finance.service import FxRateService
 from app.health.measurements.service import MeasurementService
-from app.investing.service import PortfolioReportService
+from app.investing.models import Holding, HoldingPrice
+from app.investing.schemas import InstrumentConstituentUpsert
+from app.investing.service import ConstituentService, PortfolioReportService
 from app.notifications.repository import NotificationRepository
 from app.notifications.service import NotificationService
 from app.platform.repository import WorkspaceRepository
@@ -74,6 +77,20 @@ class FxRateSeedRequest(BaseModel):
     base_currency_code: str = Field(..., min_length=1, max_length=10)
     quote_currency_code: str = Field(..., min_length=1, max_length=10)
     rate: Decimal = Field(..., gt=0, decimal_places=10)
+
+
+class HoldingPriceSeedItem(BaseModel):
+    holding_public_id: uuid.UUID
+    unit_price: Decimal = Field(..., gt=0, decimal_places=6)
+
+
+class HoldingPricesSeedRequest(BaseModel):
+    price_date: date
+    prices: list[HoldingPriceSeedItem] = Field(..., min_length=1)
+
+
+class ConstituentSnapshotSeedRequest(InstrumentConstituentUpsert):
+    instrument_public_id: uuid.UUID
 
 
 class PortfolioReportSeedRequest(BaseModel):
@@ -156,6 +173,59 @@ async def trigger_recurring_transactions(
 
     generated_count = await process_workspace_recurring_transactions(session, workspace)
     return WorkflowRunResponse(generated_count=generated_count)
+
+
+@router.post("/holding-prices", response_model=WorkflowRunResponse)
+async def seed_holding_prices(
+    payload: HoldingPricesSeedRequest,
+    _user: Annotated[dict, Depends(get_current_user)],
+    _role: Annotated[object, Depends(require_min_role("owner"))],
+    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> WorkflowRunResponse:
+    """Seed synthetic holding prices for an isolated E2E/demo workspace only."""
+    holding_ids = [item.holding_public_id for item in payload.prices]
+    result = await session.execute(
+        select(Holding).where(
+            Holding.workspace_id == workspace_id,
+            Holding.public_id.in_(holding_ids),
+        )
+    )
+    holdings_by_public_id = {holding.public_id: holding for holding in result.scalars().all()}
+    if len(holdings_by_public_id) != len(set(holding_ids)):
+        raise NotFoundError(detail="One or more holdings were not found in this workspace")
+
+    session.add_all([
+        HoldingPrice(
+            workspace_id=workspace_id,
+            holding_id=holdings_by_public_id[item.holding_public_id].id,
+            price_date=payload.price_date,
+            unit_price=item.unit_price,
+            source="e2e_seed",
+        )
+        for item in payload.prices
+    ])
+    await session.flush()
+    return WorkflowRunResponse(generated_count=len(payload.prices))
+
+
+@router.post("/constituent-snapshots", response_model=WorkflowRunResponse)
+async def seed_constituent_snapshot(
+    payload: ConstituentSnapshotSeedRequest,
+    _user: Annotated[dict, Depends(get_current_user)],
+    _role: Annotated[object, Depends(require_min_role("owner"))],
+    workspace_id: Annotated[int, Depends(get_current_workspace_id)],
+    service: Annotated[ConstituentService, Depends(get_investing_constituent_service)],
+) -> WorkflowRunResponse:
+    """Seed synthetic constituent data for an isolated E2E workspace only."""
+    await service.upsert_constituents(
+        workspace_id,
+        payload.instrument_public_id,
+        InstrumentConstituentUpsert.model_validate(
+            payload.model_dump(exclude={"instrument_public_id"})
+        ),
+    )
+    return WorkflowRunResponse(generated_count=len(payload.constituents))
 
 
 @router.post("/fx-rates", response_model=WorkflowRunResponse)

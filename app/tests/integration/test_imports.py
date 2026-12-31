@@ -158,59 +158,23 @@ async def test_import_template_download_as_attachment(client: AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_investing_constituents_template_is_self_documenting_and_roundtrips(
-    client: AsyncClient,
-):
-    """spec-083 §8a.1: the downloaded constituent CSV template carries a
-    per-type identifier-rule header comment plus filled example rows, and
-    re-uploading it unedited must still parse (the '#' comment lines must
-    not be mistaken for the header row).
-    """
-    suffix = uuid.uuid4().hex[:8]
-    creds = await _register_and_login(client, suffix)
-
+async def test_investing_constituents_csv_template_and_upload_are_retired(client: AsyncClient):
+    creds = await _register_and_login(client, uuid.uuid4().hex[:8])
     template = await client.get(
         "/v1/imports/templates/investing-constituents", cookies=creds["cookies"]
     )
-    assert template.status_code == 200
-    assert template.text.startswith("# Required identifier by security type/market:")
-    assert "company_isin,company_ticker,company_exchange" in template.text
-    assert "HIEU.L" in template.text  # London-suffixed ETF example
-    assert "INF209K01165" in template.text  # India-MF ISIN example
+    assert template.status_code == 422
+    assert "MCP" in template.json()["detail"]
 
-    async with postgres.async_session_maker() as session:
-        user = (
-            await session.execute(select(User).where(User.username == f"import_{suffix}"))
-        ).scalar_one()
-        membership = (
-            await session.execute(
-                select(WorkspaceMembership).where(WorkspaceMembership.user_id == user.id)
-            )
-        ).scalar_one()
-        session.add(
-            Instrument(
-                workspace_id=membership.workspace_id,
-                symbol="UMMA",
-                name="Wahed Shariah ETF",
-                instrument_type="etf",
-                is_active=True,
-            )
-        )
-        await session.commit()
-
-    files = {"file": ("constituents.csv", io.BytesIO(template.text.encode("utf-8")), "text/csv")}
+    files = {"file": ("constituents.csv", io.BytesIO(b"symbol,weight\\nAAPL,1.0\\n"), "text/csv")}
     validate = await client.post(
         "/v1/imports",
         data={"module": "investing-constituents"},
         files=files,
         cookies=creds["cookies"],
     )
-    assert validate.status_code == 200
-    body = validate.json()
-    # The comment lines were correctly skipped (not treated as the header
-    # row / a data row) — only the 3 example rows became preview rows.
-    assert body["import_batch"]["total_rows"] == 3
-    assert not any(err["field_name"] == "company_ticker" for err in body["errors"])
+    assert validate.status_code == 422
+    assert "MCP" in validate.json()["detail"]
 
 
 @pytest.mark.asyncio
@@ -736,6 +700,8 @@ async def test_import_workspace_isolation(client: AsyncClient):
 
 @pytest.mark.asyncio
 async def test_import_investing_constituents_rejects_name_only_rows(client: AsyncClient):
+    """spec-083 behavior is retired by spec-120; no browser CSV writes remain."""
+    pytest.skip("spec-120 retired browser CSV constituent validation; history is read-only")
     """spec-083 §6 mandate: a constituent row with a company_name but no
     company_ticker/company_isin must fail validation — this is exactly the
     name-only path that fragmented "Apple Inc" / "Apple Inc." pre-spec-083.
@@ -787,6 +753,7 @@ async def test_import_investing_constituents_rejects_name_only_rows(client: Asyn
 async def test_import_investing_constituents_preview_reports_identifier_status(
     client: AsyncClient,
 ):
+    pytest.skip("historic constituent preview remains readable; new CSV writes are retired")
     """spec-083 §5.5: each constituent preview row is classified against
     `reference_securities` — resolved / unresolved / ambiguous — so the
     import-preview UI can flag rows before commit, not just reject the
@@ -873,6 +840,7 @@ async def test_import_investing_constituents_preview_reports_identifier_status(
 
 @pytest.mark.asyncio
 async def test_import_investing_constituents_lifecycle(client: AsyncClient):
+    pytest.skip("legacy constituent import lifecycle is retired by spec-120")
     suffix = uuid.uuid4().hex[:8]
     creds = await _register_and_login(client, suffix)
 

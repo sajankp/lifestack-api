@@ -1,6 +1,6 @@
 # Feature Spec 034: Investing Constituent CSV Import
 
-**Status:** Implemented
+**Status:** Retired for browser/CSV writes by spec-120 (2026-12-31). Historical batches and constituent snapshots are preserved; this document records the former implementation only.
 **Spec ID:** 034
 
 ---

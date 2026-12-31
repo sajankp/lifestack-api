@@ -907,7 +907,7 @@ lives in its own module, one per import format:
 - `app/imports/cams_cas_import.py` + `cams_cas_parser.py` — CAMS CAS (mutual funds)
 - `app/imports/demat_cas_import.py` + `demat_cas_parser.py` — Demat CAS (NSDL holdings verification, spec-060)
 - `app/imports/finance_transfers_import.py` — `finance-transfers`
-- `app/imports/investing_constituents_import.py` — `investing-constituents`
+- `app/imports/investing_constituents_import.py` — historical parser retained for compatibility only; spec-120 rejects new validation and commit operations, and browser options/templates are retired.
 - `app/imports/investing_orders_import.py` — `investing-orders`
 - `app/imports/spending_import.py` — `spending-transactions` and `spending-budgets`
 - `app/imports/shared.py` — small helpers shared across the above

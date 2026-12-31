@@ -324,6 +324,11 @@ class ExposureAnalyticsService:
                 analysis_status="unavailable",
                 currency=None,
                 snapshot_coverage=Decimal("0"),
+                valuation_status="unavailable",
+                eligible_holding_count=sum(
+                    not self._PLACEHOLDER_SYMBOL_RE.match(h.symbol) for h in holdings
+                ),
+                valued_holding_count=0,
                 staleness_days=self.staleness_window_days,
                 warnings=[warning],
                 display_threshold_pct=display_threshold_pct,
@@ -382,9 +387,13 @@ class ExposureAnalyticsService:
             else {}
         )
 
+        eligible_holding_count = 0
+        valued_holding_count = 0
+        valued_price_dates: list[date] = []
         for h in holdings:
             if self._PLACEHOLDER_SYMBOL_RE.match(h.symbol):
                 continue
+            eligible_holding_count += 1
             instrument = None
             if h.instrument_id is not None:
                 instrument = instruments_by_id.get(h.instrument_id)
@@ -426,6 +435,8 @@ class ExposureAnalyticsService:
                     f"for {display_name}"
                 )
                 continue
+            valued_holding_count += 1
+            valued_price_dates.append(price_row.price_date)
 
             if instrument.instrument_type == InstrumentType.stock.value:
                 if instrument.company_id is None:
@@ -459,7 +470,7 @@ class ExposureAnalyticsService:
                         f"Constituent weights for {display_name} total {weight_sum}; scaled down to 1"
                     )
             decomposed += 1
-            decomposed_value += value
+            decomposed_value += min(weight_sum, Decimal("1")) * value
             for row in rows:
                 lookthrough[row.constituent_company_id] = lookthrough.get(
                     row.constituent_company_id, Decimal("0")
@@ -487,7 +498,7 @@ class ExposureAnalyticsService:
         # -- see accumulators above for why count-weighting misleads.
         attempted_value = direct_value + decomposable_value
         resolved_value = direct_value + decomposed_value
-        coverage = resolved_value / attempted_value if attempted_value > 0 else Decimal("1")
+        coverage = resolved_value / attempted_value if attempted_value > 0 else Decimal("0")
         analysis_status = "complete" if coverage >= Decimal("1") and not warnings else "partial"
         total_direct = sum((r.direct_exposure for r in rows), Decimal("0"))
         total_lookthrough = sum((r.lookthrough_exposure for r in rows), Decimal("0"))
@@ -501,6 +512,7 @@ class ExposureAnalyticsService:
             as_of_date=as_of,
             analysis_status=analysis_status,
             currency=reporting_currency,
+            oldest_price_as_of=min(valued_price_dates) if valued_price_dates else None,
             fx_as_of=fx_as_of,
             fx_rates_used={
                 key: Decimal(value)
@@ -511,6 +523,15 @@ class ExposureAnalyticsService:
             if reporting_currency
             else {},
             snapshot_coverage=coverage,
+            valuation_status=(
+                "empty"
+                if eligible_holding_count == 0
+                else "complete"
+                if valued_holding_count == eligible_holding_count
+                else "partial"
+            ),
+            eligible_holding_count=eligible_holding_count,
+            valued_holding_count=valued_holding_count,
             staleness_days=self.staleness_window_days,
             warnings=warnings,
             display_threshold_pct=display_threshold_pct,

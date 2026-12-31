@@ -84,6 +84,10 @@ class ImportCommitMixin:
         batch = await self.repository.get_by_public_id(workspace_id, import_public_id)
         if not batch:
             raise NotFoundError(detail=f"Import batch with id {import_public_id} not found")
+        if batch.module == ImportModule.investing_constituents:
+            raise ValidationError(
+                detail="This constituent CSV import is retired; no rows were committed. Use the MCP write tool."
+            )
         if batch.status != ImportStatus.validated or batch.error_rows > 0:
             raise ValidationError(detail="Only fully validated imports can be committed")
 
@@ -107,6 +111,10 @@ class ImportCommitMixin:
         batch = await self.repository.get_by_public_id(workspace_id, import_public_id)
         if not batch:
             raise NotFoundError(detail=f"Import batch with id {import_public_id} not found")
+        if batch.module == ImportModule.investing_constituents:
+            raise ValidationError(
+                detail="This constituent CSV import is retired; no rows were committed. Use the MCP write tool."
+            )
         if batch.status != ImportStatus.committing:
             raise ValidationError(detail="Import is not in committing state")
 

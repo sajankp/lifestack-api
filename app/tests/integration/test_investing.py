@@ -939,7 +939,7 @@ async def test_investing_lookthrough_exposure_and_overlap(client: AsyncClient):
     exposure = exposure_res.json()
     assert exposure["analysis_status"] == "complete"
     assert exposure["valuation_basis"] == "market_value"
-    assert exposure["snapshot_coverage"] == "1"
+    assert Decimal(exposure["snapshot_coverage"]) == Decimal("1")
     assert Decimal(exposure["total_direct_exposure"]) == Decimal("400")
     assert Decimal(exposure["total_lookthrough_exposure"]) == Decimal("1600")
     assert len(exposure["exposure"]) >= 2
@@ -1884,6 +1884,70 @@ async def test_orders_search_matches_symbol_and_instrument_name(client: AsyncCli
     # No match returns nothing.
     res = await client.get("/v1/investing/orders", params={"search": "zzzznope"})
     assert res.json()["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_orders_account_filter_is_applied_before_pagination(client: AsyncClient):
+    account_map = await _register_and_login(
+        client,
+        email="orders-account-filter@example.com",
+        username="orders-account-filter",
+        password="TestPass123!",
+    )
+    await _create_holding_via_order(
+        client, account_map["brokerage"], "NVDA", "1.00000000", "100.00"
+    )
+
+    matching = await client.get(
+        "/v1/investing/orders",
+        params={"account_id": account_map["brokerage"], "limit": 1, "offset": 0},
+    )
+    assert matching.status_code == 200
+    assert matching.json()["total"] == 1
+    assert matching.json()["items"][0]["symbol"] == "NVDA"
+
+    no_match = await client.get(
+        "/v1/investing/orders",
+        params={"account_id": str(uuid.uuid4()), "limit": 1, "offset": 0},
+    )
+    assert no_match.status_code == 200
+    assert no_match.json()["total"] == 0
+    assert no_match.json()["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_orders_sorting_is_applied_before_pagination(client: AsyncClient):
+    account_map = await _register_and_login(
+        client,
+        email="orders-sort-before-page@example.com",
+        username="orders-sort-before-page",
+        password="TestPass123!",
+    )
+    await _create_holding_via_order(
+        client,
+        account_map["brokerage"],
+        "NVDA",
+        "1.00000000",
+        "100.00",
+        occurred_at="2026-12-30T12:00:00Z",
+    )
+    await _create_holding_via_order(
+        client,
+        account_map["brokerage"],
+        "AAPL",
+        "1.00000000",
+        "100.00",
+        occurred_at="2026-12-29T12:00:00Z",
+    )
+
+    response = await client.get(
+        "/v1/investing/orders",
+        params={"sort_by": "symbol", "sort_dir": "asc", "limit": 1, "offset": 0},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 2
+    assert [item["symbol"] for item in response.json()["items"]] == ["AAPL"]
 
 
 @pytest.mark.asyncio

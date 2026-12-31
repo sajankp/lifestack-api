@@ -655,7 +655,9 @@ class PerformanceService:
                 workspace_id, today, lookthrough=True
             )
             fund_coverage = [FundCoverageItem(**row) for row in allocation["fund_coverage"]]
-            lookthrough_warnings = list(allocation["warnings"])
+            lookthrough_warnings.extend(
+                warning for warning in allocation["warnings"] if warning not in lookthrough_warnings
+            )
             for entry in allocation["sectors"]:
                 sectors.append(
                     SectorAllocationItem(
