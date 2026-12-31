@@ -486,6 +486,7 @@ async def test_exposure_analytics_single_snapshot_scales_weights_and_excludes_pl
     price_repo = MagicMock()
     price = MagicMock()
     price.unit_price = Decimal("100.00")
+    price.price_date = date(2026, 9, 12)
     price_repo.latest_prices_on_or_before_bulk = AsyncMock(return_value={1: price})
 
     inst = Instrument(
