@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -28,7 +28,12 @@ async def test_exposure_coverage_is_value_weighted_not_count_weighted(client: As
     stock_holding_id = await _create_holding_via_order(
         client, account_map["brokerage"], "AAPL", "100.00000000", "100.00"
     )
-    await _submit_holding_price(client, stock_holding_id, "125.00")
+    oldest_date = (datetime.now(UTC).date() - timedelta(days=2)).isoformat()
+    await _submit_holding_price(client, stock_holding_id, "125.00", oldest_date)
+    holdings = (await client.get("/v1/investing/holdings")).json()["items"]
+    stock = next(row for row in holdings if row["public_id"] == stock_holding_id)
+    assert stock["price_as_of"] == oldest_date
+    assert stock["price_source"] == "manual"
     # Small fund position with no constituent snapshot ingested: 1 * 10 = 10.
     fund_holding_id = await _create_holding_via_order(
         client,
@@ -63,6 +68,7 @@ async def test_exposure_coverage_is_value_weighted_not_count_weighted(client: As
     assert data["valuation_status"] == "complete"
     assert data["eligible_holding_count"] == 2
     assert data["valued_holding_count"] == 2
+    assert data["oldest_price_as_of"] == oldest_date
 
 
 @pytest.mark.asyncio

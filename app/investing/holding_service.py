@@ -262,6 +262,9 @@ class HoldingService:
 
             price_row = latest_prices.get(h.id) if h.id is not None else None
             unit_price = price_row.unit_price if price_row is not None else None
+            if price_row is not None:
+                data["price_as_of"] = price_row.price_date
+                data["price_source"] = price_row.source
             populate_valuation_fields(data, h.quantity, h.avg_cost, unit_price)
 
             items.append(HoldingResponse.model_validate(data))
@@ -309,6 +312,9 @@ class HoldingService:
                 workspace_id, holding.id, today
             )
         unit_price = price_row.unit_price if price_row is not None else None
+        if price_row is not None:
+            data["price_as_of"] = price_row.price_date
+            data["price_source"] = price_row.source
         populate_valuation_fields(data, holding.quantity, holding.avg_cost, unit_price)
 
         return HoldingResponse.model_validate(data)

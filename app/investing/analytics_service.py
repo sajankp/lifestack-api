@@ -389,6 +389,7 @@ class ExposureAnalyticsService:
 
         eligible_holding_count = 0
         valued_holding_count = 0
+        valued_price_dates: list[date] = []
         for h in holdings:
             if self._PLACEHOLDER_SYMBOL_RE.match(h.symbol):
                 continue
@@ -435,6 +436,7 @@ class ExposureAnalyticsService:
                 )
                 continue
             valued_holding_count += 1
+            valued_price_dates.append(price_row.price_date)
 
             if instrument.instrument_type == InstrumentType.stock.value:
                 if instrument.company_id is None:
@@ -510,6 +512,7 @@ class ExposureAnalyticsService:
             as_of_date=as_of,
             analysis_status=analysis_status,
             currency=reporting_currency,
+            oldest_price_as_of=min(valued_price_dates) if valued_price_dates else None,
             fx_as_of=fx_as_of,
             fx_rates_used={
                 key: Decimal(value)

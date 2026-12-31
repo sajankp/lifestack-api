@@ -74,6 +74,8 @@ class HoldingResponse(BaseModel):
     updated_at: datetime
 
     current_price: Decimal | None = None
+    price_as_of: date | None = None
+    price_source: str | None = None
     current_value: Decimal | None = None
     book_value: Decimal | None = None
     gain_loss: Decimal | None = None
@@ -452,6 +454,7 @@ class ExposureAnalyticsResponse(BaseModel):
     analysis_status: str
     valuation_basis: str = "market_value"
     currency: str | None = None
+    oldest_price_as_of: date | None = None
     fx_as_of: datetime | None = None
     fx_rates_used: dict[str, Decimal] = Field(default_factory=dict)
     snapshot_coverage: Decimal
