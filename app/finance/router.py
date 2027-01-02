@@ -113,6 +113,18 @@ async def create_account(
 ):
     account = await account_service.create_account(workspace_id, account_in)
 
+    if account.opening_balance != 0:
+        from app.finance.repository import NetWorthSnapshotRepository  # noqa: PLC0415
+        from app.investing.repository import PortfolioSnapshotRepository  # noqa: PLC0415
+
+        today = datetime.now(UTC).date()
+        await NetWorthSnapshotRepository(
+            account_service.account_repository.session
+        ).delete_for_date(workspace_id, today)
+        await PortfolioSnapshotRepository(
+            account_service.account_repository.session
+        ).delete_for_date(workspace_id, today)
+
     # A custom KPI needs at least one active account on a single currency to
     # evaluate over, so the first account in a workspace is the earliest
     # point the default KPIs can be seeded. The helper is a no-op if the
@@ -133,6 +145,17 @@ async def update_account(
     _role: Annotated[object, Depends(require_min_role("admin"))],
 ):
     account = await account_service.update_account(workspace_id, account_id, account_in)
+    if "opening_balance" in account_in.model_fields_set:
+        from app.finance.repository import NetWorthSnapshotRepository  # noqa: PLC0415
+        from app.investing.repository import PortfolioSnapshotRepository  # noqa: PLC0415
+
+        today = datetime.now(UTC).date()
+        await NetWorthSnapshotRepository(
+            account_service.account_repository.session
+        ).delete_for_date(workspace_id, today)
+        await PortfolioSnapshotRepository(
+            account_service.account_repository.session
+        ).delete_for_date(workspace_id, today)
     return AccountResponse.model_validate(account)
 
 

@@ -85,6 +85,11 @@ class Account(SQLModel, table=True):
     name: str = Field(max_length=100)
     account_type: AccountType = Field(default=AccountType.brokerage, sa_type=sa.String())
     default_currency_code: str = Field(foreign_key="currencies.code", max_length=10, index=True)
+    opening_balance: Decimal = Field(
+        default=Decimal("0"),
+        sa_type=sa.Numeric(precision=14, scale=2),
+        sa_column_kwargs={"server_default": "0", "nullable": False},
+    )
     is_active: bool = Field(default=True)
     market_scope: str | None = Field(default=None, max_length=20)
     """india | foreign | mixed — the account-level tax-regime default."""

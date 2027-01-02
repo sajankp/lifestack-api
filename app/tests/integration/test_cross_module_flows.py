@@ -93,14 +93,9 @@ async def test_investing_performance_summary_endpoint(client: AsyncClient):
     assert create_account.status_code in (201, 409)
     account_id = create_account.json()["public_id"]
 
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_id,
-            "balance": "1200.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    await client.patch(
+        f"/v1/finance/accounts/{account_id}",
+        json={"opening_balance": "1200.00"},
         cookies=creds["cookies"],
     )
     hold = await client.post(

@@ -32,17 +32,12 @@ async def _create_brokerage_account(client: AsyncClient, cookies: dict, name: st
 
 
 async def _seed_cash(client: AsyncClient, cookies: dict, account_id: str, balance: str) -> None:
-    resp = await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_id,
-            "balance": balance,
-            "currency": "INR",
-            "as_of": "2025-01-01T00:00:00Z",
-        },
+    resp = await client.patch(
+        f"/v1/finance/accounts/{account_id}",
+        json={"opening_balance": balance},
         cookies=cookies,
     )
-    assert resp.status_code == 201, resp.text
+    assert resp.status_code == 200, resp.text
 
 
 def _build_cams_pdf(folios: list[dict]) -> bytes:

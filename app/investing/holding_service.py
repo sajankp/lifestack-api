@@ -416,6 +416,7 @@ class HoldingService:
             currency_row = await self.currency_repo.get_by_code(code)
             if not currency_row or not currency_row.is_active:
                 raise ValidationError(detail=f"Unsupported currency code '{code}'")
+            await self.currency_repo.ensure_workspace_defaults(workspace_id)
             enabled = await self.currency_repo.is_enabled_for_workspace(workspace_id, code)
             if not enabled:
                 raise ValidationError(detail=f"Currency '{code}' is not enabled for this workspace")
@@ -597,6 +598,7 @@ class CashBalanceService:
             currency_row = await self.currency_repo.get_by_code(code)
             if not currency_row or not currency_row.is_active:
                 raise ValidationError(detail=f"Unsupported currency code '{code}'")
+            await self.currency_repo.ensure_workspace_defaults(workspace_id)
             enabled = await self.currency_repo.is_enabled_for_workspace(workspace_id, code)
             if not enabled:
                 raise ValidationError(detail=f"Currency '{code}' is not enabled for this workspace")

@@ -9,7 +9,7 @@ from sqlalchemy import and_, case, func, literal, or_, select, union_all
 
 from app.core.pagination import DEFAULT_LIMIT
 from app.core.repository import BaseRepository
-from app.finance.models import CapitalTransfer
+from app.finance.models import Account, CapitalTransfer
 from app.investing.models import Dividend, InvestingOrder
 from app.spending.models import (
     CategoryGroup,
@@ -954,7 +954,16 @@ class TransactionRepository(BaseRepository[SpendingTransaction]):
                 )
             )
 
-        return Decimal(str((await self.session.execute(stmt)).scalar_one() or Decimal("0")))
+        total = Decimal(str((await self.session.execute(stmt)).scalar_one() or Decimal("0")))
+        if from_date is None:
+            opening_row = await self.session.execute(
+                select(Account.opening_balance).where(
+                    Account.workspace_id == workspace_id,
+                    Account.id == account_id,
+                )
+            )
+            total += Decimal(str(opening_row.scalar_one_or_none() or Decimal("0")))
+        return total
 
 
 class BudgetRepository(BaseRepository[SpendingBudget]):

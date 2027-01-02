@@ -281,3 +281,25 @@ Accounts: **ICICI** (wallet, INR), **Groww** (brokerage, INR), **IND Money**
   Related: MCP/voice `create_transfer`/`update_transfer` now round the derived net to 2 dp
   (was a validation error), and `get_workspace_reference_data` no longer assumes
   `account_type` is an Enum.
+- **2027-01-02 (spec-122, derived cash + `accounts.opening_balance`):** Replaced the
+  derived `investing_cash_balances` snapshot chain with direct event derivation across
+  all accounts. Added `accounts.opening_balance` (`Numeric(14, 2)`, default `0`,
+  negative allowed for cards, no `opening_balance_as_of`), editable only in Account
+  Settings (`AccountsSettingsTab.tsx`). All live and historical (`as_of`) brokerage cash
+  reads (Net Worth, Investing Summary, Performance, Order buy-cash checks, `capture`,
+  `mcp`) now use `app/finance/cash_balance.py` (single `UNION ALL` grouped query).
+  Spending balances (`get_spending_balance`, `get_spending_balances_bulk`) and
+  unbounded ledger running balances (`get_account_net_balance` when `from_date is None`)
+  include `opening_balance`. Transfers, dividends, orders, and transfer/order imports
+  no longer write or delete `investing_cash_balances` rows; `_check_no_newer_snapshot`
+  guards are removed, unblocking historical deletes and edits. `get_reconciliation_summary`
+  includes `opening_balance` in `projected_balance` and returns `None` for
+  `snapshot_balance`, `snapshot_as_of`, and `discrepancy`.
+  The `investing_cash_balances` table and existing rows are preserved untouched
+  (redundant, lossless rollback); `GET /v1/investing/cash-balances` stays read-only and
+  `POST`/`PATCH`/`DELETE` return `410 Gone`. `scripts/validate_derived_cash.py` provides
+  a strictly read-only parity audit comparing legacy snapshots against derived cash and
+  flagging `MULTI_CURRENCY_SNAPSHOTS`, `CURRENCY_MISMATCH`, `PRE_SPEC_049_OUTFLOW`,
+  `MANUAL_SNAPSHOT_PRESENT`, `LEGACY_DRIFT_SUSPECTED`, and `NEGATIVE_DERIVED_BALANCE`.
+  `scripts/audit_brokerage_cash.py --apply` and `cash_audit.apply_correction` now refuse
+  writes.

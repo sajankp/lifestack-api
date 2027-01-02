@@ -96,9 +96,11 @@ class NetWorthService:
             workspace_id, spending_accounts_list
         )
 
-        # Per-(brokerage account, currency) investing cash for the breakdown table
+        # Per-(brokerage account, currency) investing cash for the breakdown table (spec-122)
         brokerage_by_id = {a.id: a for a in accounts if a.account_type == "brokerage"}
-        all_cash_rows = await self.cash_balance_repo.get_latest_per_account_currency(workspace_id)
+        all_cash_rows = await self.cash_balance_repo.get_derived_per_account_currency(
+            workspace_id, accounts=accounts
+        )
         cash_rows = [c for c in all_cash_rows if c.account_id in brokerage_by_id]
 
         # Build FX lookup covering both spending and investing cash currencies

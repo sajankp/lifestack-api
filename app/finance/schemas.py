@@ -22,6 +22,7 @@ class AccountCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     account_type: AccountType = AccountType.brokerage
     default_currency_code: str = Field(..., min_length=1, max_length=10)
+    opening_balance: Decimal = Field(default=Decimal("0"), max_digits=14, decimal_places=2)
     market_scope: str | None = None
 
     @field_validator("market_scope")
@@ -43,6 +44,7 @@ class AccountUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=100)
     account_type: AccountType | None = None
     default_currency_code: str | None = Field(default=None, min_length=1, max_length=10)
+    opening_balance: Decimal | None = Field(default=None, max_digits=14, decimal_places=2)
     is_active: bool | None = None
     market_scope: str | None = None
 
@@ -68,6 +70,7 @@ class AccountResponse(BaseModel):
     name: str
     account_type: AccountType
     default_currency_code: str
+    opening_balance: Decimal = Decimal("0")
     is_active: bool
     market_scope: str | None = None
     created_at: datetime

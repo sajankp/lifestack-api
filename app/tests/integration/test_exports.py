@@ -338,14 +338,9 @@ async def test_investing_export_includes_orders_and_auto_accounts(client: AsyncC
     assert acct_resp.status_code == 201, acct_resp.text
     account_id = acct_resp.json()["public_id"]
 
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_id,
-            "balance": "5000.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    await client.patch(
+        f"/v1/finance/accounts/{account_id}",
+        json={"opening_balance": "5000.00"},
         cookies=cookies,
     )
     order_resp = await client.post(

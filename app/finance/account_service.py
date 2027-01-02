@@ -120,8 +120,10 @@ class AccountService:
             name=account_in.name,
             account_type=account_in.account_type,
             default_currency_code=account_in.default_currency_code,
+            opening_balance=account_in.opening_balance,
         )
-        return await self.account_repository.create(account)
+        saved = await self.account_repository.create(account)
+        return saved
 
     async def update_account(
         self,
@@ -133,6 +135,9 @@ class AccountService:
         update_data = account_in.model_dump(exclude_unset=True)
         if not update_data:
             return account
+
+        if "opening_balance" in update_data and update_data["opening_balance"] is None:
+            raise ValidationError(detail="opening_balance cannot be null")
 
         new_name = update_data.get("name")
         if new_name and new_name != account.name:
@@ -247,8 +252,15 @@ class AccountService:
         id_to_account = {a.id: a for a in accounts if a.id is not None}
         if not id_to_account:
             return []
+        opening_by_account = {
+            a.id: Decimal(str(getattr(a, "opening_balance", Decimal("0")) or "0"))
+            for a in accounts
+            if a.id is not None
+        }
         bulk = await self.account_repository.get_spending_balances_bulk(
-            workspace_id, list(id_to_account.keys())
+            workspace_id,
+            list(id_to_account.keys()),
+            opening_by_account=opening_by_account,
         )
         return [
             {

@@ -370,7 +370,8 @@ class ImportCommitMixin:
                     workspace_id, user_id, batch.id
                 )
             elif batch.module == ImportModule.finance_transfers:
-                await self.repository.delete_cash_balances_for_import(workspace_id, batch.id)
+                # spec-122: derived cash updates automatically when transfer rows are deleted;
+                # frozen legacy investing_cash_balances rows are left untouched.
                 deleted_records = await self.repository.delete_capital_transfers_for_batch(
                     workspace_id, batch.id
                 )

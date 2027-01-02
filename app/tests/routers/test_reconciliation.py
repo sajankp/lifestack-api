@@ -356,19 +356,16 @@ async def test_reconciliation_happy_path(client: AsyncClient):
     )
     await _create_transfer(client, cookies, bank_id, other_id, "200.00", "2026-06-03T10:00:00Z")
 
-    # Snapshot balance: 2350 (slight discrepancy of +50)
-    await _add_cash_balance(client, cookies, bank_id, "2350.00")
-
     res = await client.get(f"/v1/finance/accounts/{bank_id}/reconciliation", cookies=cookies)
     assert res.status_code == 200
     data = res.json()
 
+    # spec-122: investing_cash_balances is retired and read-only, so snapshots return null.
     assert data["account_public_id"] == bank_id
     assert float(data["projected_balance"]) == 2300.0
-    assert float(data["snapshot_balance"]) == 2350.0
-    # discrepancy = projected - snapshot = 2300 - 2350 = -50
-    assert float(data["discrepancy"]) == -50.0
-    assert data["snapshot_as_of"] is not None
+    assert data["snapshot_balance"] is None
+    assert data["discrepancy"] is None
+    assert data["snapshot_as_of"] is None
     assert data["transaction_count"] == 2
     assert data["transfer_count"] == 1
 
@@ -488,9 +485,9 @@ async def test_reconciliation_includes_investing_orders(client: AsyncClient):
     assert res.status_code == 200
     data = res.json()
 
-    # projected = transfer_in 1000 - buy net 200 = 800; snapshot = 800 -> discrepancy 0
+    # spec-122: projected = transfer_in 1000 - buy net 200 = 800; snapshots are retired (null)
     assert float(data["projected_balance"]) == 800.0
-    assert float(data["snapshot_balance"]) == 800.0
-    assert float(data["discrepancy"]) == 0.0
+    assert data["snapshot_balance"] is None
+    assert data["discrepancy"] is None
     assert data["order_count"] == 1
     assert data["transfer_count"] == 1

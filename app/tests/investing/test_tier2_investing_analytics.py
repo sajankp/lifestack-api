@@ -67,7 +67,7 @@ async def test_allocation_breakdown_calculation():
     cash_balance.account_id = 10
     cash_balance.balance = Decimal("500.00")
     cash_balance.currency = "USD"
-    cash_repo.get_latest_per_account_currency = AsyncMock(return_value=[cash_balance])
+    cash_repo.get_derived_per_account_currency = AsyncMock(return_value=[cash_balance])
 
     # Brokerage account
     brokerage_acct = MagicMock()
@@ -159,7 +159,7 @@ async def test_lookthrough_allocation_preserves_allocation_and_sector_warnings()
     empty_company_result.scalars.return_value.all.return_value = []
     holding_repo.session.execute = AsyncMock(return_value=empty_company_result)
     cash_repo = MagicMock()
-    cash_repo.get_latest_per_account_currency = AsyncMock(return_value=[])
+    cash_repo.get_derived_per_account_currency = AsyncMock(return_value=[])
     holding_price_repo = MagicMock()
     holding_price_repo.latest_prices_on_or_before_bulk = AsyncMock(return_value={})
     instrument = Instrument(
@@ -411,7 +411,7 @@ async def test_allocation_breakdown_multicurrency_defaults_to_inr_and_filters_ca
         currency="GBP",
     )
     holding_repo.get_all_rows = AsyncMock(return_value=[h_usd, h_gbp])
-    cash_repo.get_latest_per_account_currency = AsyncMock(return_value=[])
+    cash_repo.get_derived_per_account_currency = AsyncMock(return_value=[])
 
     p1 = MagicMock()
     p1.unit_price = Decimal("100")
@@ -463,7 +463,7 @@ async def test_allocation_breakdown_multicurrency_defaults_to_inr_and_filters_ca
     assert res.currency == "INR"
     assert res.total_portfolio_value == Decimal("18000.00")
     assert any("INR" in w for w in res.warnings)
-    _, kwargs = cash_repo.get_latest_per_account_currency.call_args
+    _, kwargs = cash_repo.get_derived_per_account_currency.call_args
     assert kwargs.get("as_of") is not None
 
 

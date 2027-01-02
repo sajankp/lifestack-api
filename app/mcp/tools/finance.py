@@ -218,10 +218,10 @@ def register(mcp: FastMCP) -> None:
     async def get_investing_cash_balances(workspace_id: int) -> dict[str, Any]:
         """Get read-only brokerage (investing) cash balances for an authorized workspace.
 
-        Returns the latest ``investing_cash_balances`` snapshot per active
-        brokerage account, with currency and as-of timestamp. Spending
-        accounts (wallet/bank/card) are excluded — use ``get_account_balances``
-        for those.
+        Returns the derived cash balance (``opening_balance`` plus transfers,
+        orders, and dividends) per active brokerage account, with currency and
+        latest activity timestamp. Spending accounts (wallet/bank/card) are
+        excluded — use ``get_account_balances`` for those.
         """
         return await common.run_capture_tool(
             workspace_id, "mcp:read", "get_investing_cash_balances", {}

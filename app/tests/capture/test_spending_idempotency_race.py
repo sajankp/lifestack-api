@@ -15,7 +15,6 @@ shared test database.
 
 import asyncio
 import uuid
-from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
@@ -31,7 +30,7 @@ from app.capture.tools import AgentTools
 from app.config import settings
 from app.core.database import postgres
 from app.finance.models import Account, AccountType, WorkspaceFinanceSetting
-from app.investing.models import CashBalance, InvestingOrder
+from app.investing.models import InvestingOrder
 from app.mcp.server import create_mcp_server
 from app.platform.models import Workspace, WorkspaceMembership
 from app.spending.models import SpendingCategory, SpendingTransaction
@@ -81,16 +80,8 @@ async def _seed(engine: AsyncEngine, *, brokerage: bool = False) -> dict:
             )
         )
         if broker is not None:
-            session.add(
-                CashBalance(
-                    workspace_id=workspace.id,
-                    user_id=user.id,
-                    account_id=broker.id,
-                    balance=Decimal("100000.00"),
-                    currency="USD",
-                    as_of=datetime(2026, 1, 1, tzinfo=UTC),
-                )
-            )
+            broker.opening_balance = Decimal("100000.00")
+            session.add(broker)
         await session.commit()
         return {
             "user_id": user.id,

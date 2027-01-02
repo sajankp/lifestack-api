@@ -19,7 +19,6 @@ from app.core.pagination import DEFAULT_LIMIT
 from app.finance.models import Account
 from app.finance.repository import AccountRepository, CurrencyRepository
 from app.investing.models import (
-    CashBalance,
     CorporateAction,
     Holding,
     InvestingOrder,
@@ -196,35 +195,9 @@ class InvestingOrderService:
         return account
 
     async def _get_cash_balance(self, workspace_id: int, account_id: int, currency: str) -> Decimal:
-        latest = await self.cash_balance_repository.get_latest_for_account_currency(
+        return await self.cash_balance_repository.get_derived_for_account_currency(
             workspace_id, account_id, currency
         )
-        return latest.balance if latest is not None else Decimal("0")
-
-    async def _update_cash_balance(
-        self,
-        workspace_id: int,
-        user_id: int,
-        account_id: int,
-        currency: str,
-        delta: Decimal,
-        trigger_type: str,
-        trigger_ref: uuid.UUID,
-        as_of: datetime | None = None,
-    ) -> CashBalance:
-        current = await self._get_cash_balance(workspace_id, account_id, currency)
-        new_balance = current + delta
-        cash = CashBalance(
-            workspace_id=workspace_id,
-            user_id=user_id,
-            account_id=account_id,
-            balance=new_balance,
-            currency=currency,
-            as_of=as_of if as_of is not None else datetime.now(UTC),
-            trigger_type=trigger_type,
-            trigger_ref=trigger_ref,
-        )
-        return await self.cash_balance_repository.create(cash)
 
     def _replay_orders(
         self,
@@ -552,19 +525,8 @@ class InvestingOrderService:
         # load and mutate via the identity map, so no re-fetch is needed.
         await self._recompute_holding(workspace_id, user_id, order_in.symbol, account.id)
 
-        # Update cash balance
-        cash_delta = -net_amount if order_in.order_type == OrderType.buy else net_amount
-        await self._update_cash_balance(
-            workspace_id=workspace_id,
-            user_id=user_id,
-            account_id=account.id,
-            currency=order_in.currency,
-            delta=cash_delta,
-            trigger_type="order",
-            trigger_ref=order.public_id,
-            as_of=order.occurred_at,
-        )
-
+        # spec-122: brokerage cash is derived directly from opening_balance + events.
+        # Orders no longer write rows to investing_cash_balances.
         if audit_logger:
             await audit_logger.log(
                 workspace_id=workspace_id,
@@ -620,18 +582,7 @@ class InvestingOrderService:
         )
         self._replay_orders(remaining_orders, corporate_actions, record_sells=False)
 
-        # Reverse the cash balance impact
-        cash_delta = order.net_amount if order.order_type == "buy" else -order.net_amount
-        await self._update_cash_balance(
-            workspace_id=workspace_id,
-            user_id=user_id,
-            account_id=order.account_id,
-            currency=order.currency,
-            delta=cash_delta,
-            trigger_type="order",
-            trigger_ref=order.public_id,
-        )
-
+        # spec-122: brokerage cash is derived; deleting the order updates cash automatically.
         await self.order_repository.delete(order)
 
         # Recompute holding from remaining orders
@@ -736,15 +687,9 @@ class InvestingOrderService:
         )
         self._replay_orders(simulated_orders, corporate_actions, record_sells=False)
 
-        # Reverse old cash impact and apply the new cash impact in a single
-        # combined delta so an edit produces exactly one CashBalance snapshot
-        # row instead of two (one for the reversal, one for the new impact).
+        # For buy orders validate sufficient cash as-if the old order's cash
+        # impact had already been reversed (spec-122: derived cash).
         old_cash_reversal = order.net_amount if order.order_type == "buy" else -order.net_amount
-        new_cash_delta = -new_net if new_order_type == "buy" else new_net
-        combined_cash_delta = old_cash_reversal + new_cash_delta
-
-        # For buy orders validate sufficient cash as-if the reversal had already
-        # been applied, without actually writing it to the DB yet.
         if new_order_type == "buy":
             current_cash = await self._get_cash_balance(
                 workspace_id, order.account_id, order.currency
@@ -776,19 +721,8 @@ class InvestingOrderService:
         order.updated_at = datetime.now(UTC)
         order = await self.order_repository.save(order)
 
-        # Apply the combined cash impact in a single snapshot write
-        await self._update_cash_balance(
-            workspace_id=workspace_id,
-            user_id=user_id,
-            account_id=order.account_id,
-            currency=order.currency,
-            delta=combined_cash_delta,
-            trigger_type="order",
-            trigger_ref=order.public_id,
-            as_of=order.occurred_at,
-        )
-
-        # Recompute holding quantity and avg cost from full order history
+        # Recompute holding quantity and avg cost from full order history.
+        # spec-122: brokerage cash is derived; saving the updated order updates cash automatically.
         await self._recompute_holding(workspace_id, user_id, order.symbol, order.account_id)
 
         if audit_logger:

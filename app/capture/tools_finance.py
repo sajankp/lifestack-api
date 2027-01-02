@@ -148,10 +148,11 @@ class FinanceToolsMixin:
         return {"status": "success", "accounts": balances}
 
     async def get_investing_cash_balances(self) -> dict:
-        """Read-only brokerage cash balances (spec-059 extension): the latest
-        ``investing_cash_balances`` snapshot per active brokerage account,
-        with currency and as-of timestamp. Spending accounts (wallet/bank/
-        card) are excluded — they are covered by ``get_account_balances``."""
+        """Read-only brokerage cash balances (spec-122): derived from each active
+        brokerage account's ``opening_balance`` plus transfers, orders, and
+        dividends, with currency and latest event timestamp. Spending accounts
+        (wallet/bank/card) are excluded — they are covered by
+        ``get_account_balances``."""
         accounts = await self.account_repo.list_workspace_account_rows(
             self.workspace_id, limit=1000, offset=0
         )
@@ -161,18 +162,20 @@ class FinanceToolsMixin:
             if a.is_active and a.account_type == AccountType.brokerage and a.id is not None
         ]
         cash_repo = CashBalanceRepository(self.session)
-        latest = await cash_repo.get_latest_per_account_currency(self.workspace_id)
+        latest = await cash_repo.get_derived_per_account_currency(
+            self.workspace_id, accounts=brokerage_accounts
+        )
         latest_by_key = {(cb.account_id, cb.currency): cb for cb in latest}
 
         balances = []
         for a in sorted(brokerage_accounts, key=lambda ac: ac.name):
-            cb = latest_by_key.get((a.id, a.default_currency_code))
+            cb = latest_by_key.get((a.id, a.default_currency_code.upper()))
             balances.append({
                 "account_name": a.name,
                 "account_type": str(a.account_type),
                 "currency_code": a.default_currency_code,
                 "balance": str(cb.balance) if cb is not None else "0.00",
-                "as_of": cb.as_of.isoformat() if cb is not None else None,
+                "as_of": cb.as_of.isoformat() if cb is not None and cb.as_of is not None else None,
             })
         return {"status": "success", "accounts": balances}
 

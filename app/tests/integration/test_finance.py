@@ -11,6 +11,7 @@ from app.auth.models import User
 from app.config import settings
 from app.core.database import postgres
 from app.finance.models import Account, CapitalTransfer, FxRate, TransferModule
+from app.investing.models import CashBalance
 from app.mcp.tools.workspace import _load_workspace_reference_data
 from app.platform.models import WorkspaceMembership
 from app.spending.models import SpendingCategory, SpendingTransaction, TransactionType
@@ -680,17 +681,29 @@ async def test_finance_account_delete_rejected_when_in_use_by_investing_cash(cli
     assert account_res.status_code == 201
     account_id = account_res.json()["public_id"]
 
-    # Create a cash balance referencing the account
-    cash_res = await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_id,
-            "balance": "250.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
-    )
-    assert cash_res.status_code == 201
+    # spec-122: seed a legacy frozen CashBalance row directly to ensure FK
+    # safety check still blocks hard-deleting an account with legacy rows.
+    async with postgres.async_session_maker() as session:
+        user = (
+            await session.execute(
+                select(User).where(User.email == "finance-delete-investing@example.com")
+            )
+        ).scalar_one()
+        acct = (
+            await session.execute(select(Account).where(Account.public_id == uuid.UUID(account_id)))
+        ).scalar_one()
+        session.add(
+            CashBalance(
+                workspace_id=acct.workspace_id,
+                user_id=user.id,
+                account_id=acct.id,
+                balance=Decimal("250.00"),
+                currency="USD",
+                as_of=datetime.now(UTC),
+                source_type="manual",
+            )
+        )
+        await session.commit()
 
     # Attempt to delete the account
     delete_res = await client.delete(f"/v1/finance/accounts/{account_id}")
@@ -750,11 +763,9 @@ async def test_delete_transfer_removes_transfer_and_cash_balance(client: AsyncCl
     transfer = await _create_investing_transfer(client, from_id=bank_id, to_id=broker_id)
     transfer_id = transfer["public_id"]
 
-    # Verify cash balance was created
-    cb_res = await client.get("/v1/investing/cash-balances")
-    assert cb_res.status_code == 200
-    assert cb_res.json()["total"] == 1
-    assert cb_res.json()["items"][0]["balance"] == "1000.00"
+    # spec-122: transfers no longer write investing_cash_balances rows;
+    # derived cash is reflected directly in /v1/investing/summary.
+    assert await _broker_cash(client, broker_id) == "1000.00"
 
     delete_res = await client.delete(f"/v1/finance/transfers/{transfer_id}")
     assert delete_res.status_code == 204
@@ -763,7 +774,8 @@ async def test_delete_transfer_removes_transfer_and_cash_balance(client: AsyncCl
     get_res = await client.get(f"/v1/finance/transfers/{transfer_id}")
     assert get_res.status_code == 404
 
-    # Cash balance snapshot should also be gone
+    # Derived cash drops back to 0.00 with zero snapshot rows written
+    assert await _broker_cash(client, broker_id) == "0.00"
     cb_after = await client.get("/v1/investing/cash-balances")
     assert cb_after.status_code == 200
     assert cb_after.json()["total"] == 0
@@ -771,6 +783,7 @@ async def test_delete_transfer_removes_transfer_and_cash_balance(client: AsyncCl
 
 @pytest.mark.asyncio
 async def test_delete_transfer_blocked_by_newer_cash_balance(client: AsyncClient):
+    """spec-122: legacy snapshots no longer block deleting transfers."""
     await _register_and_login(
         client,
         email="delete-transfer-blocked@example.com",
@@ -781,23 +794,11 @@ async def test_delete_transfer_blocked_by_newer_cash_balance(client: AsyncClient
     transfer = await _create_investing_transfer(client, from_id=bank_id, to_id=broker_id)
     transfer_id = transfer["public_id"]
 
-    # Manually add another cash balance for the same account/currency (simulates order snapshot)
-    extra_cb = await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": broker_id,
-            "balance": "900.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
-    )
-    assert extra_cb.status_code == 201
+    await _place_buy(client, broker_id=broker_id)
 
     delete_res = await client.delete(f"/v1/finance/transfers/{transfer_id}")
-    assert delete_res.status_code == 409
-    detail = delete_res.json()["detail"]
-    assert "newer balance snapshot" in detail
-    assert "Delete those order imports first" in detail
+    assert delete_res.status_code == 204
+    assert await _broker_cash(client, broker_id) == "-100.00"
 
 
 @pytest.mark.asyncio
@@ -832,9 +833,8 @@ async def test_patch_transfer_notes_only_no_balance_change(client: AsyncClient):
     assert patch_res.json()["notes"] == "corrected note"
     assert patch_res.json()["net_amount_received"] == "1000.00"
 
-    # Cash balance should be unchanged
-    cb_res = await client.get("/v1/investing/cash-balances")
-    assert cb_res.json()["items"][0]["balance"] == "1000.00"
+    # Cash balance should be unchanged (derived)
+    assert await _broker_cash(client, broker_id) == "1000.00"
 
 
 @pytest.mark.asyncio
@@ -858,9 +858,7 @@ async def test_patch_transfer_amount_updates_cash_balance(client: AsyncClient):
     assert patch_res.status_code == 200
     assert patch_res.json()["net_amount_received"] == "800.00"
 
-    cb_res = await client.get("/v1/investing/cash-balances")
-    balances = cb_res.json()["items"]
-    assert any(b["balance"] == "800.00" for b in balances)
+    assert await _broker_cash(client, broker_id) == "800.00"
 
 
 @pytest.mark.asyncio
@@ -893,15 +891,14 @@ async def test_patch_transfer_to_account_moves_cash_balance(client: AsyncClient)
     assert patch_res.status_code == 200
     assert patch_res.json()["to_account_public_id"] == broker2_id
 
-    # Cash balance should now be on broker2, not broker1
-    cb_res = await client.get("/v1/investing/cash-balances")
-    balances = {b["account_name"]: b["balance"] for b in cb_res.json()["items"]}
-    assert balances.get("Broker2-acct") == "1000.00"
-    assert "Broker1-acct1" not in balances
+    # Derived cash moves to broker2, leaving broker1 at 0.00
+    assert await _broker_cash(client, broker2_id) == "1000.00"
+    assert await _broker_cash(client, broker1_id) == "0.00"
 
 
 @pytest.mark.asyncio
 async def test_patch_transfer_blocked_by_newer_cash_balance(client: AsyncClient):
+    """spec-122: editing a transfer after later orders succeeds and recomputes cash."""
     await _register_and_login(
         client,
         email="patch-transfer-blk@example.com",
@@ -912,36 +909,22 @@ async def test_patch_transfer_blocked_by_newer_cash_balance(client: AsyncClient)
     transfer = await _create_investing_transfer(client, from_id=bank_id, to_id=broker_id)
     transfer_id = transfer["public_id"]
 
-    # Add a newer snapshot on the same account to simulate a committed order
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": broker_id,
-            "balance": "900.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
-    )
+    await _place_buy(client, broker_id=broker_id)
 
     patch_res = await client.patch(
         f"/v1/finance/transfers/{transfer_id}",
         json={"net_amount_received": "1200.00", "gross_amount": "1200.00"},
     )
-    assert patch_res.status_code == 409
-    detail = patch_res.json()["detail"]
-    assert "newer balance snapshot" in detail
-    assert "Delete those order imports first" in detail
+    assert patch_res.status_code == 200
+    assert await _broker_cash(client, broker_id) == "1100.00"
 
 
 @pytest.mark.asyncio
 async def test_patch_transfer_to_new_account_blocked_by_newer_snapshot_on_target(
     client: AsyncClient,
 ):
-    """Regression test for PR #85 thread PRRT_kwDORhelTM6M7fa1: moving a
-    transfer's to_account_id to a *different* account must be blocked if that
-    target account already has a newer cash balance snapshot -- otherwise the
-    new transfer-linked snapshot would be inserted mid-chain on the target
-    account, making its later snapshots arithmetically stale."""
+    """spec-122: moving a transfer to another brokerage account with existing
+    activity succeeds and recomputes both accounts' derived balances."""
     await _register_and_login(
         client,
         email="patch-transfer-target-blk@example.com",
@@ -955,6 +938,7 @@ async def test_patch_transfer_to_new_account_blocked_by_newer_snapshot_on_target
             "name": "Broker2-tblk",
             "account_type": "brokerage",
             "default_currency_code": "USD",
+            "opening_balance": "5000.00",
         },
     )
     assert broker2.status_code == 201
@@ -963,33 +947,13 @@ async def test_patch_transfer_to_new_account_blocked_by_newer_snapshot_on_target
     transfer = await _create_investing_transfer(client, from_id=bank_id, to_id=broker1_id)
     transfer_id = transfer["public_id"]
 
-    # broker2 (the target we're about to move the transfer onto) already has
-    # a newer, unrelated snapshot (e.g. from a since-committed order import).
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": broker2_id,
-            "balance": "5000.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
-    )
-
     patch_res = await client.patch(
         f"/v1/finance/transfers/{transfer_id}",
         json={"to_account_id": broker2_id},
     )
-    assert patch_res.status_code == 409
-    detail = patch_res.json()["detail"]
-    assert "newer balance snapshot" in detail
-
-    # The transfer and its original cash balance must be untouched.
-    get_res = await client.get(f"/v1/finance/transfers/{transfer_id}")
-    assert get_res.json()["to_account_public_id"] == broker1_id
-    cb_res = await client.get("/v1/investing/cash-balances")
-    balances = {b["account_name"]: b["balance"] for b in cb_res.json()["items"]}
-    assert balances.get("Broker-tblk1") == "1000.00"
-    assert balances.get("Broker2-tblk") == "5000.00"
+    assert patch_res.status_code == 200
+    assert await _broker_cash(client, broker1_id) == "0.00"
+    assert await _broker_cash(client, broker2_id) == "6000.00"
 
 
 @pytest.mark.asyncio
@@ -1077,12 +1041,7 @@ async def test_create_outflow_transfer_decrements_brokerage_cash(client: AsyncCl
     # Now transfer 300 OUT of the brokerage back to the bank.
     await _create_outflow_transfer(client, from_id=broker_id, to_id=bank_id, amount="300.00")
 
-    cb_res = await client.get("/v1/investing/cash-balances")
-    assert cb_res.status_code == 200
-    balances = cb_res.json()["items"]
-    # Two snapshots now exist for the brokerage account: 1000 (inflow), then
-    # 700 (inflow - outflow). The latest is what matters for the current balance.
-    assert any(b["balance"] == "700.00" for b in balances)
+    assert await _broker_cash(client, broker_id) == "700.00"
 
 
 @pytest.mark.asyncio
@@ -1099,19 +1058,17 @@ async def test_delete_outflow_transfer_removes_from_side_cash_balance(client: As
         client, from_id=broker_id, to_id=bank_id, amount="300.00"
     )
 
-    cb_before = await client.get("/v1/investing/cash-balances")
-    assert cb_before.json()["total"] == 2  # inflow snapshot + outflow snapshot
+    assert await _broker_cash(client, broker_id) == "700.00"
 
     delete_res = await client.delete(f"/v1/finance/transfers/{outflow['public_id']}")
     assert delete_res.status_code == 204
 
-    cb_after = await client.get("/v1/investing/cash-balances")
-    assert cb_after.json()["total"] == 1
-    assert cb_after.json()["items"][0]["balance"] == "1000.00"
+    assert await _broker_cash(client, broker_id) == "1000.00"
 
 
 @pytest.mark.asyncio
 async def test_delete_outflow_transfer_blocked_by_newer_cash_balance(client: AsyncClient):
+    """spec-122: deleting an outflow transfer after a later order succeeds and recomputes cash."""
     await _register_and_login(
         client,
         email="outflow-delete-blk@example.com",
@@ -1123,29 +1080,11 @@ async def test_delete_outflow_transfer_blocked_by_newer_cash_balance(client: Asy
     outflow = await _create_outflow_transfer(
         client, from_id=broker_id, to_id=bank_id, amount="300.00"
     )
-
-    # Simulate a later order snapshot on the brokerage account.
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": broker_id,
-            "balance": "650.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
-    )
+    await _place_buy(client, broker_id=broker_id)
 
     delete_res = await client.delete(f"/v1/finance/transfers/{outflow['public_id']}")
-    assert delete_res.status_code == 409
-    detail = delete_res.json()["detail"]
-    assert "newer balance snapshot" in detail
-    assert "Delete those order imports first" in detail
-
-    # Nothing should have been deleted -- transfer and both snapshots survive.
-    get_res = await client.get(f"/v1/finance/transfers/{outflow['public_id']}")
-    assert get_res.status_code == 200
-    cb_res = await client.get("/v1/investing/cash-balances")
-    assert cb_res.json()["total"] == 3
+    assert delete_res.status_code == 204
+    assert await _broker_cash(client, broker_id) == "900.00"
 
 
 @pytest.mark.asyncio
@@ -1168,11 +1107,7 @@ async def test_patch_outflow_transfer_amount_updates_from_side_cash_balance(clie
     )
     assert patch_res.status_code == 200
 
-    cb_res = await client.get("/v1/investing/cash-balances")
-    balances = cb_res.json()["items"]
-    # In-place delta adjustment: 700 (1000 - 300) -> 500 (1000 - 500)
-    assert any(b["balance"] == "500.00" for b in balances)
-    assert not any(b["balance"] == "700.00" for b in balances)
+    assert await _broker_cash(client, broker_id) == "500.00"
 
 
 @pytest.mark.asyncio
@@ -1219,23 +1154,15 @@ async def test_investing_to_investing_transfer_writes_two_snapshots(client: Asyn
     assert transfer.status_code == 201
     transfer_id = transfer.json()["public_id"]
 
-    cb_res = await client.get("/v1/investing/cash-balances")
-    # Results are ordered newest-first; BrokerA has two rows (1000 seed, then
-    # 600 from this transfer), so build the dict from oldest-first so the
-    # latest snapshot per account wins on duplicate keys.
-    balances = {b["account_name"]: b["balance"] for b in reversed(cb_res.json()["items"])}
-    assert balances.get("BrokerA") == "600.00"  # 1000 - 400
-    assert balances.get("BrokerB") == "400.00"
+    # spec-122: investing-to-investing transfer derives both sides without writing snapshots.
+    assert await _broker_cash(client, a_id) == "600.00"  # 1000 - 400
+    assert await _broker_cash(client, b_id) == "400.00"
 
-    # Deleting must clean up BOTH snapshots (previously only get_by_trigger_ref
-    # was used, which would have raised MultipleResultsFound here).
     delete_res = await client.delete(f"/v1/finance/transfers/{transfer_id}")
     assert delete_res.status_code == 204
 
-    cb_after = await client.get("/v1/investing/cash-balances")
-    balances_after = {b["account_name"]: b["balance"] for b in cb_after.json()["items"]}
-    assert balances_after.get("BrokerA") == "1000.00"
-    assert "BrokerB" not in balances_after
+    assert await _broker_cash(client, a_id) == "1000.00"
+    assert await _broker_cash(client, b_id) == "0.00"
 
 
 @pytest.mark.asyncio
@@ -1408,14 +1335,17 @@ async def _place_buy(client: AsyncClient, *, broker_id: str, qty: str = "1") -> 
 
 
 async def _broker_cash(client: AsyncClient, broker_id: str) -> str:
-    res = await client.get("/v1/investing/cash-balances", params={"account_id": broker_id})
-    assert res.status_code == 200
-    items = sorted(res.json()["items"], key=lambda i: i["created_at"])
-    return items[-1]["balance"]
+    res = await client.get("/v1/finance/net-worth")
+    assert res.status_code == 200, res.text
+    for item in res.json()["investing_accounts"]:
+        if item["account_public_id"] == broker_id:
+            return f"{Decimal(str(item['balance'])):.2f}"
+    return "0.00"
 
 
 @pytest.mark.asyncio
 async def test_delete_inflow_transfer_blocked_by_later_order_snapshot(client: AsyncClient):
+    """spec-122: deleting an inflow transfer after a later buy succeeds and recomputes cash."""
     await _register_and_login(
         client,
         email="del-in-order-blk@example.com",
@@ -1429,15 +1359,14 @@ async def test_delete_inflow_transfer_blocked_by_later_order_snapshot(client: As
 
     res = await client.delete(f"/v1/finance/transfers/{transfer['public_id']}")
 
-    assert res.status_code == 409, res.text
-    assert "newer balance snapshot" in res.json()["detail"]
-    # Nothing was deleted: the transfer and displayed cash are untouched.
-    assert (await client.get(f"/v1/finance/transfers/{transfer['public_id']}")).status_code == 200
-    assert await _broker_cash(client, broker_id) == "900.00"
+    assert res.status_code == 204, res.text
+    assert (await client.get(f"/v1/finance/transfers/{transfer['public_id']}")).status_code == 404
+    assert await _broker_cash(client, broker_id) == "-100.00"
 
 
 @pytest.mark.asyncio
 async def test_patch_inflow_transfer_blocked_by_later_order_snapshot(client: AsyncClient):
+    """spec-122: editing an inflow transfer after a later buy succeeds and recomputes cash."""
     await _register_and_login(
         client,
         email="patch-in-order-blk@example.com",
@@ -1453,13 +1382,13 @@ async def test_patch_inflow_transfer_blocked_by_later_order_snapshot(client: Asy
         json={"net_amount_received": "1200.00", "gross_amount": "1200.00"},
     )
 
-    assert res.status_code == 409, res.text
-    assert "newer balance snapshot" in res.json()["detail"]
-    assert await _broker_cash(client, broker_id) == "900.00"
+    assert res.status_code == 200, res.text
+    assert await _broker_cash(client, broker_id) == "1100.00"
 
 
 @pytest.mark.asyncio
 async def test_delete_outflow_transfer_blocked_by_later_order_snapshot(client: AsyncClient):
+    """spec-122: deleting an outflow transfer after a later buy succeeds and recomputes cash."""
     await _register_and_login(
         client,
         email="del-out-order-blk@example.com",
@@ -1476,8 +1405,8 @@ async def test_delete_outflow_transfer_blocked_by_later_order_snapshot(client: A
 
     res = await client.delete(f"/v1/finance/transfers/{outflow['public_id']}")
 
-    assert res.status_code == 409, res.text
-    assert await _broker_cash(client, broker_id) == "800.00"
+    assert res.status_code == 204, res.text
+    assert await _broker_cash(client, broker_id) == "900.00"
 
 
 @pytest.mark.asyncio

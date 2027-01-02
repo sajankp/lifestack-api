@@ -19,7 +19,6 @@ from app.core.exceptions import ValidationError
 from app.finance.models import CapitalTransfer, TransferModule
 from app.imports.models import ImportBatch, ImportPreviewRow
 from app.imports.shared import AddErrorFn, WeightEntry, norm
-from app.investing.models import CashBalance as InvestingCashBalance
 from app.investing.order_service import InvestingOrderService
 
 TEMPLATE_ROW = (
@@ -332,33 +331,6 @@ async def commit_finance_transfers_chunk(
 
         # Mirror what finance.service.create_transfer does: update
         # investing cash balance when money flows into an investing account.
-        # Use an in-memory cache so multiple transfers in the same batch
-        # accumulate correctly without N+1 DB queries.
-        if transfer.to_module == TransferModule.investing and order_service is not None:
-            # public_id is a uuid.uuid4 default_factory — already populated on
-            # Python instantiation, no flush needed before reading it.
-            cache_key = (to_account_id, transfer.to_currency_code)
-            if cache_key not in cash_balance_cache:
-                cash_repo = order_service.cash_balance_repository
-                latest = await cash_repo.get_latest_for_account_currency(
-                    workspace_id, to_account_id, transfer.to_currency_code
-                )
-                cash_balance_cache[cache_key] = (
-                    latest.balance if latest is not None else Decimal("0")
-                )
-            new_balance = cash_balance_cache[cache_key] + transfer.net_amount_received
-            cash_balance_cache[cache_key] = new_balance
-            new_cash = InvestingCashBalance(
-                workspace_id=workspace_id,
-                user_id=user_id,
-                account_id=to_account_id,
-                balance=new_balance,
-                currency=transfer.to_currency_code,
-                as_of=transfer.occurred_at,
-                source_type="imported",
-                source_import_id=batch.id,
-                trigger_type="transfer",
-                trigger_ref=transfer.public_id,
-            )
-            session.add(new_cash)
+        # spec-122: brokerage cash is derived directly from opening_balance + events.
+        # Transfer imports no longer write rows to investing_cash_balances.
     return inserted
