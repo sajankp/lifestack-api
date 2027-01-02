@@ -411,6 +411,7 @@ async def delete_dividend(
     workspace_id: Annotated[int, Depends(get_current_workspace_id)],
     user: Annotated[dict, Depends(get_current_user)],
     audit_logger: Annotated[AuditLogger, Depends(get_audit_logger)],
+    snapshot_repo: Annotated[PortfolioSnapshotRepository, Depends(get_investing_snapshot_repo)],
     _role: Annotated[object, Depends(require_min_role("member"))],
 ):
     await dividend_service.delete_dividend(
@@ -419,6 +420,7 @@ async def delete_dividend(
         actor_id=user["id"],
         audit_logger=audit_logger,
     )
+    await snapshot_repo.delete_for_date(workspace_id, datetime.now(UTC).date())
 
 
 @router.get("/holding-verifications", response_model=PaginatedResponse[HoldingVerificationResponse])

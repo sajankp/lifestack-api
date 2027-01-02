@@ -23,7 +23,7 @@ from app.core.dependencies import (
     get_reference_resolve_service,
     require_min_role,
 )
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import GoneError, NotFoundError
 from app.core.pagination import PaginatedResponse, PaginationParams, build_page
 from app.finance.service import AccountService
 from app.investing.compliance_service import HoldingComplianceService
@@ -220,71 +220,46 @@ async def list_cash_balances(
     return build_page(items, total, pagination)
 
 
+_CASH_BALANCE_RETIRED_DETAIL = (
+    "Cash balance snapshots are retired and read-only. "
+    "Set the account's opening_balance in Account Settings instead."
+)
+
+
 @router.post(
     "/cash-balances", response_model=CashBalanceResponse, status_code=status.HTTP_201_CREATED
 )
 async def create_cash_balance(
     cash_in: CashBalanceCreate,
-    cash_service: Annotated[CashBalanceService, Depends(get_investing_cash_balance_service)],
-    account_service: Annotated[AccountService, Depends(get_finance_account_service)],
-    snapshot_repo: Annotated[PortfolioSnapshotRepository, Depends(get_investing_snapshot_repo)],
     workspace_id: Annotated[int, Depends(get_current_workspace_id)],
-    user: Annotated[dict, Depends(get_current_user)],
-    audit_logger: Annotated[AuditLogger, Depends(get_audit_logger)],
+    _user: Annotated[dict, Depends(get_current_user)],
     _role: Annotated[object, Depends(require_min_role("member"))],
 ):
-    cash = await cash_service.create_cash_balance(
-        user["id"], workspace_id, cash_in, audit_logger=audit_logger
-    )
-    await snapshot_repo.delete_for_date(workspace_id, datetime.now(UTC).date())
-    account = await account_service.account_repository.get_by_id(workspace_id, cash.account_id)
-    data = cash.model_dump()
-    data["account_id"] = account.public_id if account else None
-    data["account_name"] = account.name if account else "Unknown"
-    return CashBalanceResponse.model_validate(data)
+    _ = (cash_in, workspace_id)
+    raise GoneError(detail=_CASH_BALANCE_RETIRED_DETAIL)
 
 
 @router.patch("/cash-balances/{cash_balance_id}", response_model=CashBalanceResponse)
 async def update_cash_balance(
     cash_balance_id: uuid.UUID,
     cash_in: CashBalanceUpdate,
-    cash_service: Annotated[CashBalanceService, Depends(get_investing_cash_balance_service)],
-    account_service: Annotated[AccountService, Depends(get_finance_account_service)],
-    snapshot_repo: Annotated[PortfolioSnapshotRepository, Depends(get_investing_snapshot_repo)],
     workspace_id: Annotated[int, Depends(get_current_workspace_id)],
-    user: Annotated[dict, Depends(get_current_user)],
-    audit_logger: Annotated[AuditLogger, Depends(get_audit_logger)],
+    _user: Annotated[dict, Depends(get_current_user)],
     _role: Annotated[object, Depends(require_min_role("member"))],
 ):
-    cash = await cash_service.update_cash_balance(
-        workspace_id,
-        cash_balance_id,
-        cash_in,
-        actor_id=user["id"],
-        audit_logger=audit_logger,
-    )
-    await snapshot_repo.delete_for_date(workspace_id, datetime.now(UTC).date())
-    account = await account_service.account_repository.get_by_id(workspace_id, cash.account_id)
-    data = cash.model_dump()
-    data["account_id"] = account.public_id if account else None
-    data["account_name"] = account.name if account else "Unknown"
-    return CashBalanceResponse.model_validate(data)
+    _ = (cash_balance_id, cash_in, workspace_id)
+    raise GoneError(detail=_CASH_BALANCE_RETIRED_DETAIL)
 
 
 @router.delete("/cash-balances/{cash_balance_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_cash_balance(
     cash_balance_id: uuid.UUID,
-    cash_service: Annotated[CashBalanceService, Depends(get_investing_cash_balance_service)],
-    snapshot_repo: Annotated[PortfolioSnapshotRepository, Depends(get_investing_snapshot_repo)],
     workspace_id: Annotated[int, Depends(get_current_workspace_id)],
-    user: Annotated[dict, Depends(get_current_user)],
-    audit_logger: Annotated[AuditLogger, Depends(get_audit_logger)],
+    _user: Annotated[dict, Depends(get_current_user)],
     _role: Annotated[object, Depends(require_min_role("member"))],
 ):
-    await cash_service.delete_cash_balance(
-        workspace_id, cash_balance_id, actor_id=user["id"], audit_logger=audit_logger
-    )
-    await snapshot_repo.delete_for_date(workspace_id, datetime.now(UTC).date())
+    _ = (cash_balance_id, workspace_id)
+    raise GoneError(detail=_CASH_BALANCE_RETIRED_DETAIL)
 
 
 @router.get("/summary", response_model=InvestingSummaryResponse)

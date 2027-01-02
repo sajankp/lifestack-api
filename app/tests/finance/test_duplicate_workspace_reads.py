@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event
 
 from app.auth.models import User
 from app.core.database import postgres
@@ -28,7 +28,7 @@ from app.finance.repository import (
     FxRateRepository,
     NetWorthSnapshotRepository,
 )
-from app.investing.models import CashBalance, Holding, Instrument
+from app.investing.models import Holding, Instrument
 from app.investing.performance_service import InvestingSummaryService
 from app.investing.repository import (
     CashBalanceRepository,
@@ -62,7 +62,11 @@ async def _seed(session) -> None:
         )
     )
     broker = Account(
-        workspace_id=WS, name="Broker", account_type="brokerage", default_currency_code="USD"
+        workspace_id=WS,
+        name="Broker",
+        account_type="brokerage",
+        default_currency_code="USD",
+        opening_balance=Decimal("5000"),
     )
     bank = Account(workspace_id=WS, name="Bank", account_type="bank", default_currency_code="USD")
     session.add_all([broker, bank])
@@ -88,16 +92,7 @@ async def _seed(session) -> None:
             avg_cost=Decimal("100"),
         )
     )
-    session.add(
-        CashBalance(
-            workspace_id=WS,
-            user_id=ALICE,
-            account_id=broker_id,
-            balance=Decimal("5000"),
-            currency="USD",
-            as_of=datetime(2026, 12, 1, tzinfo=UTC),
-        )
-    )
+    # spec-122: opening_balance on brokerage account replaces legacy CashBalance row.
     # Live valuation reads system FX rows only (workspace_id IS NULL).
     session.add(
         FxRate(
@@ -239,27 +234,14 @@ async def test_multi_currency_net_worth_keeps_its_fx_numbers(override_database_u
     async with postgres.async_session_maker() as session:
         await _seed(session)
 
-        # A holding and a cash balance in EUR, with EUR -> USD available.
-        broker = (
-            (
-                await session.execute(
-                    select(Account).where(
-                        Account.workspace_id == WS, Account.account_type == "brokerage"
-                    )
-                )
-            )
-            .scalars()
-            .first()
-        )
-        assert broker is not None
+        # spec-122 + spec-050: one account per currency; add a EUR brokerage account.
         session.add(
-            CashBalance(
+            Account(
                 workspace_id=WS,
-                user_id=ALICE,
-                account_id=broker.id,
-                balance=Decimal("1000"),
-                currency="EUR",
-                as_of=datetime(2026, 12, 1, tzinfo=UTC),
+                name="Broker EUR",
+                account_type="brokerage",
+                default_currency_code="EUR",
+                opening_balance=Decimal("1000"),
             )
         )
         await session.flush()

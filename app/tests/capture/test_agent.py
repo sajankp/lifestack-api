@@ -470,8 +470,8 @@ async def test_get_account_balances_tool(seed_agent_test_data):
 
 @pytest.mark.asyncio
 async def test_get_investing_cash_balances_tool(seed_agent_test_data):
-    """The latest investing_cash_balances snapshot is returned per active
-    brokerage account, with currency and as-of; spending accounts are excluded."""
+    """Derived brokerage cash (opening_balance + events) is returned per active
+    brokerage account; spending accounts are excluded (spec-122)."""
     async with postgres.async_session_maker() as session:
         account = (
             await session.execute(
@@ -481,17 +481,8 @@ async def test_get_investing_cash_balances_tool(seed_agent_test_data):
                 )
             )
         ).scalar_one()
-        session.add(
-            CashBalance(
-                workspace_id=20,
-                user_id=10,
-                account_id=account.id,
-                balance=Decimal("1250.50"),
-                currency="USD",
-                as_of=datetime(2026, 6, 1, 8, 30, tzinfo=UTC),
-                source_type="manual",
-            )
-        )
+        account.opening_balance = Decimal("1250.50")
+        session.add(account)
         await session.commit()
 
     res = await execute_agent_tool(
@@ -504,7 +495,7 @@ async def test_get_investing_cash_balances_tool(seed_agent_test_data):
     assert by_name["Chase Brokerage"]["account_type"] == "brokerage"
     assert by_name["Chase Brokerage"]["currency_code"] == "USD"
     assert by_name["Chase Brokerage"]["balance"] == "1250.50"
-    assert by_name["Chase Brokerage"]["as_of"] == "2026-06-01T08:30:00+00:00"
+    assert by_name["Chase Brokerage"]["as_of"] is None
 
 
 @pytest.mark.asyncio
@@ -2342,7 +2333,7 @@ async def test_spec095_transfer_tool_family_preview_and_mutation(seed_agent_test
         assert tx_row.to_module == "investing"
         assert tx_row.source_type == "voice_agent"
 
-        # Verify brokerage cash balance was updated
+        # spec-122: brokerage cash is derived; transfers no longer write cash snapshots.
         cash_row = (
             await session.execute(
                 select(CashBalance).where(
@@ -2351,8 +2342,7 @@ async def test_spec095_transfer_tool_family_preview_and_mutation(seed_agent_test
                 )
             )
         ).scalar_one_or_none()
-        assert cash_row is not None
-        assert cash_row.balance == Decimal("200.00")
+        assert cash_row is None
 
     # 3. List transfers
     t_list = await execute_agent_tool(
@@ -2607,7 +2597,7 @@ async def test_spec095_idempotency_and_provenance(seed_agent_test_data):
         ).scalar()
         assert t_count == 1
 
-        # Only 1 cash balance snapshot created for this transfer
+        # spec-122: transfers no longer write rows to investing_cash_balances.
         cash_count = (
             await session.execute(
                 select(func.count(CashBalance.id)).where(
@@ -2616,7 +2606,7 @@ async def test_spec095_idempotency_and_provenance(seed_agent_test_data):
                 )
             )
         ).scalar()
-        assert cash_count == 1
+        assert cash_count == 0
 
     # 2. Idempotent Transaction
     tx1 = await execute_agent_tool(

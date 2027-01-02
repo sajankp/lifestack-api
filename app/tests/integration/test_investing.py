@@ -7,6 +7,7 @@ from httpx import AsyncClient
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import select
 
+from app.auth.models import User
 from app.core.audit import AuditLog
 from app.core.database import postgres
 from app.core.exceptions import ValidationError as AppValidationError
@@ -91,16 +92,19 @@ async def _create_holding_via_order(
     """Create a holding by placing a buy order (the only supported path)."""
     cost = float(quantity) * float(price)
     occurred_at = occurred_at or datetime.now(UTC).isoformat()
-    cash_res = await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_id,
-            "balance": f"{cost + 1000:.2f}",
-            "currency": currency.upper(),
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    # Top up opening_balance on the account (spec-122 replaces POST /cash-balances).
+    accts_res = await client.get("/v1/finance/accounts", params={"limit": 200})
+    assert accts_res.status_code == 200, accts_res.text
+    current_ob = Decimal("0")
+    for item in accts_res.json()["items"]:
+        if item["public_id"] == account_id:
+            current_ob = Decimal(str(item.get("opening_balance", "0")))
+            break
+    patch_res = await client.patch(
+        f"/v1/finance/accounts/{account_id}",
+        json={"opening_balance": f"{current_ob + Decimal(str(cost + 1000)):.2f}"},
     )
-    assert cash_res.status_code == 201, cash_res.text
+    assert patch_res.status_code == 200, patch_res.text
     order_payload: dict = {
         "account_id": account_id,
         "order_type": "buy",
@@ -271,19 +275,14 @@ async def test_investing_crud_summary_and_audit(client: AsyncClient):
     assert updated["quantity"] == "10.50000000"
     assert updated["avg_cost"] == "150.250000"
 
-    # Create cash balance
-    create_cash = {
-        "account_id": account_map["brokerage"],
-        "balance": "1000.00",
-        "currency": "usd",
-        "as_of": datetime.now(UTC).isoformat(),
-    }
-    cash_res = await client.post("/v1/investing/cash-balances", json=create_cash)
-    assert cash_res.status_code == 201
-    cash = cash_res.json()
-    assert cash["balance"] == "1000.00"
-    assert cash["currency"] == "USD"
-    assert cash["account_id"] == account_map["brokerage"]
+    # Set opening_balance (spec-122 replaces POST /cash-balances) so cash_total = 1000.00
+    patch_acct = await client.patch(
+        f"/v1/finance/accounts/{account_map['brokerage']}",
+        json={
+            "opening_balance": f"{Decimal('10.50000000') * Decimal('150.25') + Decimal('1000.00'):.2f}"
+        },
+    )
+    assert patch_acct.status_code == 200, patch_acct.text
 
     # Verify summary
     summary_res = await client.get("/v1/investing/summary")
@@ -307,18 +306,8 @@ async def test_investing_crud_summary_and_audit(client: AsyncClient):
             .scalars()
             .one()
         )
-        db_cash = (
-            (
-                await session.execute(
-                    select(CashBalance).where(CashBalance.public_id == uuid.UUID(cash["public_id"]))
-                )
-            )
-            .scalars()
-            .one()
-        )
         assert db_holding.quantity == Decimal("10.50000000")
         assert db_holding.symbol == "AAPL2"
-        assert db_cash.balance == Decimal("1000.00")
 
         # Verify account matches by DB ID
         linked_account = (
@@ -327,7 +316,6 @@ async def test_investing_crud_summary_and_audit(client: AsyncClient):
             )
         ).scalar_one()
         assert db_holding.account_id == linked_account.id
-        assert db_cash.account_id == linked_account.id
 
         audits = (
             (
@@ -436,6 +424,7 @@ async def test_investing_workspace_isolation(client: AsyncClient):
 
 @pytest.mark.asyncio
 async def test_investing_cash_balance_update_and_delete(client: AsyncClient):
+    """spec-122: /investing/cash-balances write endpoints are retired (410 Gone)."""
     account_map = await _register_and_login(
         client,
         email="investing-cash@example.com",
@@ -450,69 +439,20 @@ async def test_investing_cash_balance_update_and_delete(client: AsyncClient):
         "as_of": datetime.now(UTC).isoformat(),
     }
     create_res = await client.post("/v1/investing/cash-balances", json=create_cash)
-    assert create_res.status_code == 201
-    cash = create_res.json()
-    cash_id = cash["public_id"]
-
-    # Fetch cash from DB before update/delete to verify audit log by entity_id
-    async with postgres.async_session_maker() as session:
-        db_cash = (
-            (
-                await session.execute(
-                    select(CashBalance).where(CashBalance.public_id == uuid.UUID(cash_id))
-                )
-            )
-            .scalars()
-            .one()
-        )
-        db_cash_id = db_cash.id
+    assert create_res.status_code == 410
 
     update_res = await client.patch(
-        f"/v1/investing/cash-balances/{cash_id}",
+        f"/v1/investing/cash-balances/{uuid.uuid4()}",
         json={"balance": "200.00"},
     )
-    assert update_res.status_code == 200
-    updated = update_res.json()
-    assert updated["balance"] == "200.00"
-    assert updated["currency"] == "USD"
-    assert updated["account_id"] == account_map["wallet"]
+    assert update_res.status_code == 410
 
-    delete_res = await client.delete(f"/v1/investing/cash-balances/{cash_id}")
-    assert delete_res.status_code == 204
+    delete_res = await client.delete(f"/v1/investing/cash-balances/{uuid.uuid4()}")
+    assert delete_res.status_code == 410
 
     list_res = await client.get("/v1/investing/cash-balances")
     assert list_res.status_code == 200
     assert list_res.json()["items"] == []
-
-    # Verify audit logs
-    async with postgres.async_session_maker() as session:
-        audits = (
-            (
-                await session.execute(
-                    select(AuditLog)
-                    .where(AuditLog.entity_type == "cash_balance")
-                    .where(AuditLog.entity_id == db_cash_id)
-                    .order_by(AuditLog.timestamp.asc())
-                )
-            )
-            .scalars()
-            .all()
-        )
-
-        assert len(audits) == 3
-        assert audits[0].module == "investing"
-        assert audits[0].action == "create"
-        assert audits[0].details["before"] is None
-        assert audits[0].details["after"]["balance"] == "123.45"
-
-        assert audits[1].action == "update"
-        assert audits[1].details["before"]["balance"] == "123.45"
-        assert audits[1].details["after"]["balance"] == "200.00"
-        assert "balance" in audits[1].details["changed_fields"]
-
-        assert audits[2].action == "delete"
-        assert audits[2].details["before"]["balance"] == "200.00"
-        assert audits[2].details["after"] is None
 
 
 @pytest.mark.asyncio
@@ -529,49 +469,24 @@ async def test_investing_multi_currency_summary(client: AsyncClient):
     # (USD) or the misleadingly-named but USD-default account_map["gbp-wallet"].
     gbp_broker_id = await _create_brokerage_account(client, "GBP Brokerage", "GBP")
 
-    # 1. Create USD asset via order on brokerage; then zero out the leftover cash
+    # 1. Create USD asset via order on brokerage; opening_balance == cost leaves cash at 0
     await _create_holding_via_order(
         client, account_map["brokerage"], "AAPL", "10.00000000", "150.00", "usd"
     )
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_map["brokerage"],
-            "balance": "0.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    await client.patch(
+        f"/v1/finance/accounts/{account_map['brokerage']}",
+        json={"opening_balance": "1500.00"},
     )
-    # 2. Create GBP asset via order on the GBP brokerage; then zero out the leftover cash
+    # 2. Create GBP asset via order on the GBP brokerage; opening_balance = cost + 500 -> cash 500
     await _create_holding_via_order(client, gbp_broker_id, "SAP", "5.00000000", "100.00", "gbp")
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": gbp_broker_id,
-            "balance": "0.00",
-            "currency": "GBP",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    await client.patch(
+        f"/v1/finance/accounts/{gbp_broker_id}",
+        json={"opening_balance": "1000.00"},
     )
-    # 3. Create USD cash balance
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_map["usd-wallet"],
-            "balance": "1000.00",
-            "currency": "usd",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
-    )
-    # 4. Create GBP cash balance
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": gbp_broker_id,
-            "balance": "500.00",
-            "currency": "gbp",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    # 3. Set USD cash via opening_balance on usd-wallet
+    await client.patch(
+        f"/v1/finance/accounts/{account_map['usd-wallet']}",
+        json={"opening_balance": "1000.00"},
     )
 
     # Multi-currency without reporting currency should require conversion.
@@ -637,15 +552,10 @@ async def test_performance_summary_converts_multi_currency_snapshot(client: Asyn
     usd_holding_id = await _create_holding_via_order(
         client, account_map["usd-wallet"], "AAPL", "2.00000000", "100.00", "usd"
     )
-    # Zero out the order's leftover USD cash so EUR-wallet is the only cash source
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_map["usd-wallet"],
-            "balance": "0.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    # opening_balance == order cost leaves USD cash at 0
+    await client.patch(
+        f"/v1/finance/accounts/{account_map['usd-wallet']}",
+        json={"opening_balance": "200.00"},
     )
 
     # One account, one currency (spec-050): account_map's "gbp-wallet"/"eur-wallet"
@@ -656,27 +566,16 @@ async def test_performance_summary_converts_multi_currency_snapshot(client: Asyn
     gbp_holding_id = await _create_holding_via_order(
         client, gbp_broker_id, "VUSA", "3.00000000", "10.00", "gbp"
     )
-    # Zero out the order's leftover GBP cash
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": gbp_broker_id,
-            "balance": "0.00",
-            "currency": "GBP",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    await client.patch(
+        f"/v1/finance/accounts/{gbp_broker_id}",
+        json={"opening_balance": "30.00"},
     )
 
-    cash_res = await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": eur_broker_id,
-            "balance": "100.00",
-            "currency": "eur",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    cash_res = await client.patch(
+        f"/v1/finance/accounts/{eur_broker_id}",
+        json={"opening_balance": "100.00"},
     )
-    assert cash_res.status_code == 201, cash_res.text
+    assert cash_res.status_code == 200, cash_res.text
 
     await _submit_holding_price(client, usd_holding_id, "110.00", price_date.isoformat())
     await _submit_holding_price(client, gbp_holding_id, "12.00", price_date.isoformat())
@@ -796,23 +695,13 @@ async def test_performance_summary_cash_total_excludes_non_brokerage_accounts(cl
     assert bank_res.status_code == 201, bank_res.text
     bank_id = bank_res.json()["public_id"]
 
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_map["brokerage"],
-            "balance": "1000.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    await client.patch(
+        f"/v1/finance/accounts/{account_map['brokerage']}",
+        json={"opening_balance": "1000.00"},
     )
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": bank_id,
-            "balance": "500.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    await client.patch(
+        f"/v1/finance/accounts/{bank_id}",
+        json={"opening_balance": "500.00"},
     )
 
     perf_res = await client.get("/v1/investing/performance/summary")
@@ -833,14 +722,9 @@ async def test_performance_summary_cash_total_reflects_same_day_order_changes(cl
         password="TestPass123!",
     )
 
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_map["brokerage"],
-            "balance": "1000.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    await client.patch(
+        f"/v1/finance/accounts/{account_map['brokerage']}",
+        json={"opening_balance": "1000.00"},
     )
 
     # First read creates today's portfolio snapshot.
@@ -1439,16 +1323,11 @@ async def test_update_holding_symbol_renames_linked_orders(client: AsyncClient):
     )
     # A second buy order against the same (wrong) symbol so the cascade is exercised
     # against more than one order row.
-    cash_res = await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_id,
-            "balance": "1000.00",
-            "currency": "INR",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    cash_res = await client.patch(
+        f"/v1/finance/accounts/{account_id}",
+        json={"opening_balance": "1000.00"},
     )
-    assert cash_res.status_code == 201, cash_res.text
+    assert cash_res.status_code == 200, cash_res.text
     second_order_res = await client.post(
         "/v1/investing/orders",
         json={
@@ -1592,16 +1471,11 @@ async def test_update_holding_symbol_then_new_order_recomputes_renamed_holding(
     )
     assert response.status_code == 200
 
-    cash_res = await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_id,
-            "balance": "1000.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    cash_res = await client.patch(
+        f"/v1/finance/accounts/{account_id}",
+        json={"opening_balance": "1000.00"},
     )
-    assert cash_res.status_code == 201, cash_res.text
+    assert cash_res.status_code == 200, cash_res.text
     second_order_res = await client.post(
         "/v1/investing/orders",
         json={
@@ -1800,16 +1674,11 @@ async def test_fifo_cost_basis_matches_broker_lot_consumption(client: AsyncClien
     )
     account_id = await _create_brokerage_account(client, "INR Brokerage", "INR")
 
-    cash_res = await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_id,
-            "balance": "100000.00",
-            "currency": "INR",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    cash_res = await client.patch(
+        f"/v1/finance/accounts/{account_id}",
+        json={"opening_balance": "100000.00"},
     )
-    assert cash_res.status_code == 201, cash_res.text
+    assert cash_res.status_code == 200, cash_res.text
 
     async def _place(order_type: str, quantity: str, price: str, occurred_at: datetime) -> dict:
         res = await client.post(
@@ -2100,6 +1969,7 @@ async def test_networth_conversion_ignores_same_day_rate_uses_previous_close(
 
 @pytest.mark.asyncio
 async def test_create_cash_balance_rejects_currency_mismatch(client: AsyncClient):
+    """spec-122: POST /investing/cash-balances is retired and returns 410."""
     account_map = await _register_and_login(
         client,
         email="cash-currency-mismatch@example.com",
@@ -2115,16 +1985,14 @@ async def test_create_cash_balance_rejects_currency_mismatch(client: AsyncClient
             "as_of": datetime.now(UTC).isoformat(),
         },
     )
-    assert res.status_code == 422
-    assert "does not match account" in res.json()["detail"]
+    assert res.status_code == 410
 
 
 @pytest.mark.asyncio
 async def test_create_cash_balance_allows_any_account_type_when_currency_matches(
     client: AsyncClient,
 ):
-    """Reconciliation depends on this: a bank/wallet account must still be able
-    to have a cash-balance snapshot (spec-050 restricts currency, not account type)."""
+    """spec-122: POST /investing/cash-balances is retired and returns 410."""
     account_map = await _register_and_login(
         client,
         email="cash-any-account-type@example.com",
@@ -2134,42 +2002,28 @@ async def test_create_cash_balance_allows_any_account_type_when_currency_matches
     res = await client.post(
         "/v1/investing/cash-balances",
         json={
-            "account_id": account_map["wallet"],  # USD, account_type="brokerage" per helper
+            "account_id": account_map["wallet"],
             "balance": "100.00",
             "currency": "USD",
             "as_of": datetime.now(UTC).isoformat(),
         },
     )
-    assert res.status_code == 201, res.text
+    assert res.status_code == 410
 
 
 @pytest.mark.asyncio
 async def test_update_cash_balance_rejects_currency_mismatch(client: AsyncClient):
-    account_map = await _register_and_login(
+    """spec-122: PATCH /investing/cash-balances is retired and returns 410."""
+    await _register_and_login(
         client,
         email="cash-update-currency-mismatch@example.com",
         username="cash-update-currency-mismatch",
         password="TestPass123!",
     )
-    created = await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_map["brokerage"],
-            "balance": "100.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    res = await client.patch(
+        f"/v1/investing/cash-balances/{uuid.uuid4()}", json={"currency": "INR"}
     )
-    assert created.status_code == 201
-    public_id = created.json()["public_id"]
-
-    res = await client.patch(f"/v1/investing/cash-balances/{public_id}", json={"currency": "INR"})
-    assert res.status_code == 422
-    assert "does not match account" in res.json()["detail"]
-
-    # Patching an unrelated field is unaffected.
-    ok = await client.patch(f"/v1/investing/cash-balances/{public_id}", json={"balance": "150.00"})
-    assert ok.status_code == 200
+    assert res.status_code == 410
 
 
 @pytest.mark.asyncio
@@ -2180,14 +2034,9 @@ async def test_place_order_rejects_currency_mismatch(client: AsyncClient):
         username="order-currency-mismatch",
         password="TestPass123!",
     )
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_map["brokerage"],
-            "balance": "10000.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    await client.patch(
+        f"/v1/finance/accounts/{account_map['brokerage']}",
+        json={"opening_balance": "10000.00"},
     )
     res = await client.post(
         "/v1/investing/orders",
@@ -2311,16 +2160,29 @@ async def test_networth_does_not_double_count_wallet_cash_balance_snapshot(
             "occurred_at": datetime.now(UTC).isoformat(),
         },
     )
-    # Backfill a cash-balance snapshot on the wallet (non-brokerage) account.
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": wallet_id,
-            "balance": "5000.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
-    )
+    # Seed a legacy frozen CashBalance row directly for the wallet (non-brokerage)
+    # account and verify it does not double-count in net worth.
+    async with postgres.async_session_maker() as session:
+        wallet_row = (
+            await session.execute(select(Account).where(Account.public_id == uuid.UUID(wallet_id)))
+        ).scalar_one()
+        user_row = (
+            await session.execute(
+                select(User).where(User.email == "networth-wallet-cash@example.com")
+            )
+        ).scalar_one()
+        session.add(
+            CashBalance(
+                workspace_id=wallet_row.workspace_id,
+                user_id=user_row.id,
+                account_id=wallet_row.id,
+                balance=Decimal("5000.00"),
+                currency="USD",
+                as_of=datetime.now(UTC),
+                source_type="manual",
+            )
+        )
+        await session.commit()
 
     nw = (await client.get("/v1/finance/net-worth")).json()
     # spending_total already includes the wallet's 5000 via the ledger; the
@@ -2338,24 +2200,44 @@ async def test_cash_balances_account_id_filter_scopes_server_side(client: AsyncC
         username="cash-balances-account-filter",
         password="TestPass123!",
     )
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_map["brokerage"],
-            "balance": "100.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
-    )
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_map["wallet"],
-            "balance": "200.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
-    )
+    # spec-122: seed legacy rows directly since POST /cash-balances is read-only.
+    async with postgres.async_session_maker() as session:
+        user_row = (
+            await session.execute(
+                select(User).where(User.email == "cash-balances-account-filter@example.com")
+            )
+        ).scalar_one()
+        broker_row = (
+            await session.execute(
+                select(Account).where(Account.public_id == uuid.UUID(account_map["brokerage"]))
+            )
+        ).scalar_one()
+        wallet_row = (
+            await session.execute(
+                select(Account).where(Account.public_id == uuid.UUID(account_map["wallet"]))
+            )
+        ).scalar_one()
+        session.add_all([
+            CashBalance(
+                workspace_id=broker_row.workspace_id,
+                user_id=user_row.id,
+                account_id=broker_row.id,
+                balance=Decimal("100.00"),
+                currency="USD",
+                as_of=datetime.now(UTC),
+                source_type="manual",
+            ),
+            CashBalance(
+                workspace_id=wallet_row.workspace_id,
+                user_id=user_row.id,
+                account_id=wallet_row.id,
+                balance=Decimal("200.00"),
+                currency="USD",
+                as_of=datetime.now(UTC),
+                source_type="manual",
+            ),
+        ])
+        await session.commit()
 
     all_res = await client.get("/v1/investing/cash-balances")
     assert all_res.json()["total"] == 2
@@ -2372,8 +2254,8 @@ async def test_cash_balances_account_id_filter_scopes_server_side(client: AsyncC
 
 @pytest.mark.asyncio
 async def test_update_order_writes_single_combined_cash_balance_snapshot(client: AsyncClient):
-    """update_order should reverse the old cash impact and apply the new one
-    as a single combined delta -- one new CashBalance row per edit, not two."""
+    """spec-122: placing or editing an order writes zero CashBalance rows and
+    immediately updates derived brokerage cash."""
     account_map = await _register_and_login(
         client,
         email="update-order-single-snapshot@example.com",
@@ -2382,16 +2264,11 @@ async def test_update_order_writes_single_combined_cash_balance_snapshot(client:
     )
     account_id = account_map["brokerage"]
 
-    cash_res = await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_id,
-            "balance": "10000.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    cash_res = await client.patch(
+        f"/v1/finance/accounts/{account_id}",
+        json={"opening_balance": "10000.00"},
     )
-    assert cash_res.status_code == 201, cash_res.text
+    assert cash_res.status_code == 200, cash_res.text
 
     order_res = await client.post(
         "/v1/investing/orders",
@@ -2409,21 +2286,6 @@ async def test_update_order_writes_single_combined_cash_balance_snapshot(client:
     order = order_res.json()
     order_id = order["public_id"]
 
-    async with postgres.async_session_maker() as session:
-        pre_update_count = (
-            (
-                await session.execute(
-                    select(CashBalance).where(CashBalance.trigger_ref == uuid.UUID(order_id))
-                )
-            )
-            .scalars()
-            .all()
-        )
-    assert len(pre_update_count) == 1
-
-    # Edit the order's quantity -- this reverses the old cash impact (+1000
-    # buy reversal) and applies the new one (-1500 for 15 units @ 100) in a
-    # single combined delta.
     update_res = await client.patch(
         f"/v1/investing/orders/{order_id}",
         json={"quantity": "15.00000000"},
@@ -2434,19 +2296,17 @@ async def test_update_order_writes_single_combined_cash_balance_snapshot(client:
         rows = (
             (
                 await session.execute(
-                    select(CashBalance)
-                    .where(CashBalance.trigger_ref == uuid.UUID(order_id))
-                    .order_by(CashBalance.created_at)
+                    select(CashBalance).where(CashBalance.trigger_ref == uuid.UUID(order_id))
                 )
             )
             .scalars()
             .all()
         )
-    # One row from order placement + exactly ONE new row from the edit (was 2).
-    assert len(rows) == 2
-    final_balance = rows[-1].balance
-    # 10000 starting cash - 1500 (15 * 100) = 8500
-    assert final_balance == Decimal("8500.00")
+    assert rows == []
+    # 10000 opening cash - 1500 (15 * 100) = 8500
+    summary = await client.get("/v1/investing/summary")
+    assert summary.status_code == 200
+    assert Decimal(summary.json()["cash_total"]) == Decimal("8500.00")
 
 
 @pytest.mark.asyncio
@@ -2594,8 +2454,8 @@ async def test_corporate_action_split_scales_lot_and_allows_post_split_sell(clie
     assert Decimal(sell_data["realized_gain_loss"]) == Decimal("2000.00")
     assert Decimal(sell_data["avg_cost_at_sale"]) == Decimal("500.000000")
 
-    # The sell (and only the sell) writes a cash-balance row here.
-    assert await _cash_balance_count(client, broker_id) == count_before_sell + 1
+    # spec-122: orders derive cash without writing CashBalance rows.
+    assert await _cash_balance_count(client, broker_id) == count_before_sell
 
     holdings_final = (await client.get("/v1/investing/holdings")).json()["items"]
     closed = next(h for h in holdings_final if h["symbol"] == "AAPL")
@@ -2799,11 +2659,11 @@ async def test_corporate_action_split_is_reconciliation_neutral(client: AsyncCli
     recon_res = await client.get(f"/v1/finance/accounts/{broker_id}/reconciliation")
     assert recon_res.status_code == 200, recon_res.text
     data = recon_res.json()
-    # projected = transfer_in 1000 - buy net 200 + sell net 240 = 1040;
-    # snapshot is written only by the transfer/buy/sell, never the split.
+    # spec-122: projected = transfer_in 1000 - buy net 200 + sell net 240 = 1040;
+    # snapshots are retired (null).
     assert float(data["projected_balance"]) == 1040.0
-    assert float(data["snapshot_balance"]) == 1040.0
-    assert float(data["discrepancy"]) == 0.0
+    assert data["snapshot_balance"] is None
+    assert data["discrepancy"] is None
     assert data["order_count"] == 2
     assert data["transfer_count"] == 1
 
@@ -2844,12 +2704,12 @@ async def test_create_dividend_credits_cash_with_no_offsetting_debit(client: Asy
     assert data["income_type"] == "dividend"
     assert data["symbol"] == "NVDA"
 
+    # spec-122: dividend credits derived cash without writing CashBalance rows.
     cash_res = await client.get("/v1/investing/cash-balances", params={"account_id": broker_id})
     assert cash_res.status_code == 200
-    balances = cash_res.json()["items"]
-    assert len(balances) == 1
-    assert balances[0]["balance"] == "90.00"
-    assert balances[0]["trigger_type"] == "dividend"
+    assert cash_res.json()["items"] == []
+    summary = await client.get("/v1/investing/summary")
+    assert Decimal(summary.json()["cash_total"]) == Decimal("90.00")
 
     transfers_res = await client.get("/v1/finance/transfers")
     assert transfers_res.status_code == 200
@@ -2991,8 +2851,8 @@ async def test_dividend_reconciliation_is_included_in_projected_balance(client: 
     assert recon_res.status_code == 200, recon_res.text
     data = recon_res.json()
     assert float(data["projected_balance"]) == 90.0
-    assert float(data["snapshot_balance"]) == 90.0
-    assert float(data["discrepancy"]) == 0.0
+    assert data["snapshot_balance"] is None
+    assert data["discrepancy"] is None
     assert data["dividend_count"] == 1
 
 
@@ -3024,10 +2884,9 @@ async def test_update_dividend_amount_recomputes_cash_credit(client: AsyncClient
     assert update_res.status_code == 200, update_res.text
     assert update_res.json()["net_amount"] == "135.00"
 
-    cash_res = await client.get("/v1/investing/cash-balances", params={"account_id": broker_id})
-    balances = cash_res.json()["items"]
-    assert len(balances) == 1
-    assert balances[0]["balance"] == "135.00"
+    # spec-122: dividend update immediately changes derived cash without writing CashBalance rows.
+    summary = await client.get("/v1/investing/summary")
+    assert Decimal(summary.json()["cash_total"]) == Decimal("135.00")
 
 
 # ---------------------------------------------------------------------------
@@ -3036,16 +2895,11 @@ async def test_update_dividend_amount_recomputes_cash_credit(client: AsyncClient
 
 
 async def _fund_brokerage(client: AsyncClient, broker_id: str, amount: str = "100000.00") -> None:
-    res = await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": broker_id,
-            "balance": amount,
-            "currency": "USD",
-            "as_of": "2023-12-01T00:00:00Z",
-        },
+    res = await client.patch(
+        f"/v1/finance/accounts/{broker_id}",
+        json={"opening_balance": amount},
     )
-    assert res.status_code == 201, res.text
+    assert res.status_code == 200, res.text
 
 
 @pytest.mark.asyncio
@@ -3504,11 +3358,10 @@ async def test_transfers_after_order_updates_net_worth_and_reconciliation_cash_b
         f"Expected $1100.0, got: {investing_accs[broker_id]['balance']}"
     )
 
-    # 6. Check Reconciliation: Snapshot balance must be $1100
+    # 6. Check Reconciliation: projected_balance must be $1100; snapshots are retired (null)
     rec_res = await client.get(f"/v1/finance/accounts/{broker_id}/reconciliation")
     assert rec_res.status_code == 200
     rec_data = rec_res.json()
-    assert float(rec_data["snapshot_balance"]) == 1100.0, (
-        f"Expected snapshot_balance $1100.0, got: {rec_data['snapshot_balance']}"
-    )
-    assert float(rec_data["discrepancy"]) == 0.0
+    assert float(rec_data["projected_balance"]) == 1100.0
+    assert rec_data["snapshot_balance"] is None
+    assert rec_data["discrepancy"] is None

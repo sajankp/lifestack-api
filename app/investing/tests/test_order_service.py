@@ -128,9 +128,7 @@ def _make_service(
     account_repo.get_by_public_id = AsyncMock(return_value=account)
     holding_repo.get_by_unique_key = AsyncMock(return_value=existing_holding)
 
-    latest_cash = MagicMock()
-    latest_cash.balance = cash_balance
-    cash_balance_repo.get_latest_for_account_currency = AsyncMock(return_value=latest_cash)
+    cash_balance_repo.get_derived_for_account_currency = AsyncMock(return_value=cash_balance)
     cash_balance_repo.create = AsyncMock(side_effect=lambda cb: cb)
 
     instrument_service.find_or_create_instrument = AsyncMock(return_value=None)
@@ -508,21 +506,21 @@ async def test_backdated_sell_exceeding_chronological_capacity_raises():
 
 @pytest.mark.asyncio
 async def test_buy_deducts_net_amount_from_cash():
+    """spec-122: orders derive cash instead of writing investing_cash_balances rows."""
     svc = _make_service(existing_holding=None, cash_balance=Decimal("5000"))
     order_in = _make_order_create(
         order_type=OrderType.buy, quantity="10", price="150.00", fee="1.99"
     )
 
-    await svc.place_order(WS, USER, order_in)
+    created = await svc.place_order(WS, USER, order_in)
 
-    created_cash = svc.cash_balance_repository.create.call_args[0][0]
-    expected_net = Decimal("10") * Decimal("150") + Decimal("1.99")  # 1501.99
-    assert created_cash.balance == Decimal("5000") - expected_net
-    assert created_cash.trigger_type == "order"
+    assert created.net_amount == Decimal("10") * Decimal("150") + Decimal("1.99")
+    svc.cash_balance_repository.create.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_sell_adds_net_amount_to_cash():
+    """spec-122: orders derive cash instead of writing investing_cash_balances rows."""
     prior_buy = _make_order(id=1, order_type="buy", quantity="10", price="150", occurred_at=EARLY)
     existing = _make_holding(qty="10", avg_cost="150.00")
     svc = _make_service(
@@ -532,11 +530,10 @@ async def test_sell_adds_net_amount_to_cash():
         order_type=OrderType.sell, quantity="5", price="180.00", fee="1.99"
     )
 
-    await svc.place_order(WS, USER, order_in)
+    created = await svc.place_order(WS, USER, order_in)
 
-    created_cash = svc.cash_balance_repository.create.call_args[0][0]
-    expected_net = Decimal("5") * Decimal("180") - Decimal("1.99")  # 898.01
-    assert created_cash.balance == Decimal("0") + expected_net
+    assert created.net_amount == Decimal("5") * Decimal("180") - Decimal("1.99")
+    svc.cash_balance_repository.create.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

@@ -328,6 +328,34 @@ class CashBalanceRepository(BaseRepository[CashBalance]):
         )
         return result.scalars().all()
 
+    async def get_derived_for_account_currency(
+        self,
+        workspace_id: int,
+        account_id: int,
+        currency: str,
+        as_of: datetime | None = None,
+    ) -> Decimal:
+        """Compute live (or as-of) derived brokerage cash from opening_balance + events (spec-122)."""
+        from app.application.cash_balance import compute_account_cash_balance  # noqa: PLC0415
+
+        _ = currency
+        return await compute_account_cash_balance(
+            self.session, workspace_id, account_id, as_of=as_of
+        )
+
+    async def get_derived_per_account_currency(
+        self,
+        workspace_id: int,
+        as_of: datetime | None = None,
+        accounts: Sequence | None = None,
+    ):
+        """Compute derived cash rows for brokerage accounts (spec-122)."""
+        from app.application.cash_balance import compute_brokerage_cash_balances  # noqa: PLC0415
+
+        return await compute_brokerage_cash_balances(
+            self.session, workspace_id, as_of=as_of, accounts=accounts
+        )
+
 
 class HoldingComplianceRepository(BaseRepository[HoldingCompliance]):
     async def get_by_holding(self, workspace_id: int, holding_id: int) -> HoldingCompliance | None:

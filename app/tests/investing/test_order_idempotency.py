@@ -1,6 +1,5 @@
 """Order idempotency: dry_run, source_ref dedupe and the possible_duplicate warning (spec-101)."""
 
-from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
@@ -64,17 +63,9 @@ async def seed(override_database_url, monkeypatch):
         )
         session.add_all([broker, broker2, other_broker])
         await session.flush()
-        for account, ws in ((broker, WS), (broker2, WS), (other_broker, WS + 1)):
-            session.add(
-                CashBalance(
-                    workspace_id=ws,
-                    user_id=USER,
-                    account_id=account.id,
-                    balance=Decimal("10000.00"),
-                    currency="USD",
-                    as_of=datetime(2026, 1, 1, tzinfo=UTC),
-                )
-            )
+        for account in (broker, broker2, other_broker):
+            account.opening_balance = Decimal("10000.00")
+            session.add(account)
         await session.commit()
         return {
             "broker": str(broker.public_id),

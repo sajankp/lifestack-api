@@ -11,7 +11,7 @@ from sqlalchemy import delete, select
 
 from app.auth.models import User
 from app.core.database import postgres
-from app.finance.models import CapitalTransfer
+from app.finance.models import Account, CapitalTransfer
 from app.investing.cash_audit import CorrectionRefusedError, apply_correction, audit_brokerage_cash
 from app.investing.models import CashBalance
 from app.platform.models import WorkspaceMembership
@@ -38,15 +38,53 @@ async def _workspace_id(email: str) -> int:
         return membership.workspace_id
 
 
+async def _seed_legacy_snapshot(
+    email: str,
+    broker_id: str,
+    balance: Decimal,
+    *,
+    trigger_type: str | None = None,
+    trigger_ref: uuid.UUID | None = None,
+) -> tuple[int, int]:
+    ws = await _workspace_id(email)
+    async with postgres.async_session_maker() as session:
+        user = (await session.execute(select(User).where(User.email == email))).scalar_one()
+        acct = (
+            await session.execute(select(Account).where(Account.public_id == uuid.UUID(broker_id)))
+        ).scalar_one()
+        session.add(
+            CashBalance(
+                workspace_id=ws,
+                user_id=user.id,
+                account_id=acct.id,
+                balance=balance,
+                currency="USD",
+                as_of=datetime.now(UTC),
+                trigger_type=trigger_type,
+                trigger_ref=trigger_ref,
+                source_type="manual" if trigger_type is None else "system",
+            )
+        )
+        await session.commit()
+        return ws, acct.id
+
+
 @pytest.mark.asyncio
 async def test_audit_is_clean_for_consistent_ledger(client: AsyncClient):
-    await _register_and_login(
-        client, email="audit-clean@example.com", username="audit-clean", password="TestPass123!"
-    )
+    email = "audit-clean@example.com"
+    await _register_and_login(client, email=email, username="audit-clean", password="TestPass123!")
     bank_id, broker_id = await _create_bank_and_brokerage(client, suffix="-ac")
-    await _create_investing_transfer(client, from_id=bank_id, to_id=broker_id)
+    xfer = await _create_investing_transfer(client, from_id=bank_id, to_id=broker_id)
     await _place_buy(client, broker_id=broker_id)
-    ws = await _workspace_id("audit-clean@example.com")
+    # spec-122: seed legacy snapshot chain directly to exercise read-only audit_brokerage_cash.
+    ws, _ = await _seed_legacy_snapshot(
+        email,
+        broker_id,
+        Decimal("1000.00"),
+        trigger_type="transfer",
+        trigger_ref=uuid.UUID(xfer["public_id"]),
+    )
+    await _seed_legacy_snapshot(email, broker_id, Decimal("900.00"), trigger_type="order")
 
     async with postgres.async_session_maker() as session:
         rows = await audit_brokerage_cash(session, ws)
@@ -59,13 +97,19 @@ async def test_audit_is_clean_for_consistent_ledger(client: AsyncClient):
 
 @pytest.mark.asyncio
 async def test_audit_reports_drift_left_by_mid_chain_transfer_delete(client: AsyncClient):
-    await _register_and_login(
-        client, email="audit-drift@example.com", username="audit-drift", password="TestPass123!"
-    )
+    email = "audit-drift@example.com"
+    await _register_and_login(client, email=email, username="audit-drift", password="TestPass123!")
     bank_id, broker_id = await _create_bank_and_brokerage(client, suffix="-ad")
     transfer = await _create_investing_transfer(client, from_id=bank_id, to_id=broker_id)
     await _place_buy(client, broker_id=broker_id)  # chain: 1000 -> 900
-    ws = await _workspace_id("audit-drift@example.com")
+    ws, _ = await _seed_legacy_snapshot(
+        email,
+        broker_id,
+        Decimal("1000.00"),
+        trigger_type="transfer",
+        trigger_ref=uuid.UUID(transfer["public_id"]),
+    )
+    await _seed_legacy_snapshot(email, broker_id, Decimal("900.00"), trigger_type="order")
 
     # Reproduce what the old delete path did: drop the transfer and ITS snapshot
     # only, leaving the later order snapshot (900) untouched.
@@ -87,22 +131,11 @@ async def test_audit_reports_drift_left_by_mid_chain_transfer_delete(client: Asy
 
 @pytest.mark.asyncio
 async def test_audit_treats_manual_snapshot_as_anchor(client: AsyncClient):
-    await _register_and_login(
-        client, email="audit-anchor@example.com", username="audit-anchor", password="TestPass123!"
-    )
+    email = "audit-anchor@example.com"
+    await _register_and_login(client, email=email, username="audit-anchor", password="TestPass123!")
     bank_id, broker_id = await _create_bank_and_brokerage(client, suffix="-aa")
     await _create_investing_transfer(client, from_id=bank_id, to_id=broker_id)
-    res = await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": broker_id,
-            "balance": "10.72",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
-    )
-    assert res.status_code == 201
-    ws = await _workspace_id("audit-anchor@example.com")
+    ws, _ = await _seed_legacy_snapshot(email, broker_id, Decimal("10.72"), trigger_type=None)
 
     async with postgres.async_session_maker() as session:
         rows = await audit_brokerage_cash(session, ws)
@@ -121,7 +154,14 @@ async def _make_drift(client: AsyncClient, email: str, suffix: str) -> tuple[int
     bank_id, broker_id = await _create_bank_and_brokerage(client, suffix=suffix)
     transfer = await _create_investing_transfer(client, from_id=bank_id, to_id=broker_id)
     await _place_buy(client, broker_id=broker_id)
-    ws = await _workspace_id(email)
+    ws, acct_id = await _seed_legacy_snapshot(
+        email,
+        broker_id,
+        Decimal("1000.00"),
+        trigger_type="transfer",
+        trigger_ref=uuid.UUID(transfer["public_id"]),
+    )
+    await _seed_legacy_snapshot(email, broker_id, Decimal("900.00"), trigger_type="order")
     transfer_uuid = uuid.UUID(transfer["public_id"])
     async with postgres.async_session_maker() as session:
         await session.execute(delete(CashBalance).where(CashBalance.trigger_ref == transfer_uuid))
@@ -129,40 +169,33 @@ async def _make_drift(client: AsyncClient, email: str, suffix: str) -> tuple[int
             delete(CapitalTransfer).where(CapitalTransfer.public_id == transfer_uuid)
         )
         await session.commit()
-        (row,) = await audit_brokerage_cash(session, ws)
-    return ws, row.account_id
+    return ws, acct_id
 
 
 @pytest.mark.asyncio
 async def test_apply_correction_appends_one_snapshot_and_clears_drift(client: AsyncClient):
+    """spec-122: apply_correction is retired and refuses writes."""
     ws, acct = await _make_drift(client, "audit-apply@example.com", "-ap")
 
     async with postgres.async_session_maker() as session:
-        before = len((await session.execute(select(CashBalance))).scalars().all())
-        row = await apply_correction(
-            session,
-            workspace_id=ws,
-            account_id=acct,
-            currency="USD",
-            reviewed_expected=Decimal("-100.00"),
-            source_ref="audit-repair-test",
-        )
-        await session.commit()
-        assert row.balance == Decimal("-100.00")
-        after = len((await session.execute(select(CashBalance))).scalars().all())
-        (checked,) = await audit_brokerage_cash(session, ws)
-
-    assert after == before + 1  # append-only: nothing edited or deleted
-    assert checked.latest_balance == Decimal("-100.00")
-    assert checked.drift == 0
+        with pytest.raises(CorrectionRefusedError, match="retired and read-only"):
+            await apply_correction(
+                session,
+                workspace_id=ws,
+                account_id=acct,
+                currency="USD",
+                reviewed_expected=Decimal("-100.00"),
+                source_ref="audit-repair-test",
+            )
 
 
 @pytest.mark.asyncio
 async def test_apply_correction_refuses_when_reviewed_value_is_stale(client: AsyncClient):
+    """spec-122: apply_correction is retired and refuses writes."""
     ws, acct = await _make_drift(client, "audit-stale@example.com", "-st")
 
     async with postgres.async_session_maker() as session:
-        with pytest.raises(CorrectionRefusedError, match="not the reviewed"):
+        with pytest.raises(CorrectionRefusedError, match="retired and read-only"):
             await apply_correction(
                 session,
                 workspace_id=ws,
@@ -175,21 +208,22 @@ async def test_apply_correction_refuses_when_reviewed_value_is_stale(client: Asy
 
 @pytest.mark.asyncio
 async def test_apply_correction_refuses_when_there_is_no_drift(client: AsyncClient):
+    """spec-122: apply_correction is retired and refuses writes."""
+    email = "audit-nodrift@example.com"
     await _register_and_login(
-        client, email="audit-nodrift@example.com", username="audit-nodrift", password="TestPass123!"
+        client, email=email, username="audit-nodrift", password="TestPass123!"
     )
     bank_id, broker_id = await _create_bank_and_brokerage(client, suffix="-nd")
     await _create_investing_transfer(client, from_id=bank_id, to_id=broker_id)
-    ws = await _workspace_id("audit-nodrift@example.com")
+    ws, acct_id = await _seed_legacy_snapshot(email, broker_id, Decimal("1000.00"))
 
     async with postgres.async_session_maker() as session:
-        (row,) = await audit_brokerage_cash(session, ws)
-        with pytest.raises(CorrectionRefusedError, match="no drift"):
+        with pytest.raises(CorrectionRefusedError, match="retired and read-only"):
             await apply_correction(
                 session,
                 workspace_id=ws,
-                account_id=row.account_id,
+                account_id=acct_id,
                 currency="USD",
-                reviewed_expected=row.expected_balance,
+                reviewed_expected=Decimal("1000.00"),
                 source_ref="audit-repair-test",
             )

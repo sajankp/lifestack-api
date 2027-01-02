@@ -41,17 +41,12 @@ async def _create_brokerage_account(client: AsyncClient, name: str, currency: st
 
 
 async def _fund_account(client: AsyncClient, account_id: str, amount: str = "100000") -> None:
-    """Orders are cash-settled, so the account needs a balance first."""
-    res = await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_id,
-            "balance": amount,
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    """Orders are cash-settled; set opening_balance on the account (spec-122)."""
+    res = await client.patch(
+        f"/v1/finance/accounts/{account_id}",
+        json={"opening_balance": amount},
     )
-    assert res.status_code == 201, res.text
+    assert res.status_code == 200, res.text
 
 
 async def _seed_fx_rate(client: AsyncClient, *, currency: str = "USD", rate: str = "95.00") -> None:

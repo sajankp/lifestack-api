@@ -339,13 +339,24 @@ class AccountRepository(BaseRepository[Account]):
         outflow = Decimal(str(row[7] or "0"))
         outflow_count = int(row[8] or 0)
 
-        projected_balance = income - expense + inflow - outflow
+        opening_row = await self.session.execute(
+            select(Account.opening_balance).where(
+                Account.workspace_id == workspace_id,
+                Account.id == account_id,
+            )
+        )
+        opening_balance = Decimal(str(opening_row.scalar_one_or_none() or "0"))
+
+        projected_balance = opening_balance + income - expense + inflow - outflow
         transfer_count = inflow_count + outflow_count
 
         return projected_balance, tx_count, transfer_count, first_at, last_at
 
     async def get_spending_balances_bulk(
-        self, workspace_id: int, account_ids: list[int]
+        self,
+        workspace_id: int,
+        account_ids: list[int],
+        opening_by_account: dict[int, Decimal] | None = None,
     ) -> dict[int, tuple[Decimal, int, int, "datetime | None", "datetime | None"]]:
         """Return spending balance data for multiple accounts in three queries instead of N.
 
@@ -419,6 +430,17 @@ class AccountRepository(BaseRepository[Account]):
         )
         outflow_by_account: dict[int, tuple] = {row[0]: row for row in outflow_result.all()}
 
+        if opening_by_account is None:
+            opening_rows = await self.session.execute(
+                select(Account.id, Account.opening_balance).where(
+                    Account.workspace_id == workspace_id,
+                    Account.id.in_(account_ids),
+                )
+            )
+            opening_by_account = {
+                int(row[0]): Decimal(str(row[1] or "0")) for row in opening_rows.all()
+            }
+
         results: dict[int, tuple[Decimal, int, int, datetime | None, datetime | None]] = {}
         for account_id in account_ids:
             tx = tx_by_account.get(account_id)
@@ -436,7 +458,8 @@ class AccountRepository(BaseRepository[Account]):
             outflow = Decimal(str(out[1] or "0")) if out else Decimal("0")
             outflow_count = int(out[2] or 0) if out else 0
 
-            projected_balance = income - expense + inflow - outflow
+            opening_balance = opening_by_account.get(account_id, Decimal("0"))
+            projected_balance = opening_balance + income - expense + inflow - outflow
             transfer_count = inflow_count + outflow_count
             results[account_id] = (projected_balance, tx_count, transfer_count, first_at, last_at)
 
@@ -522,30 +545,16 @@ class AccountRepository(BaseRepository[Account]):
 
         projected_balance = ledger_balance + orders_net + dividend_net
 
-        snapshot_row = await self.session.execute(
-            select(CashBalance.balance, CashBalance.as_of)
-            .where(
-                CashBalance.workspace_id == workspace_id,
-                CashBalance.account_id == account_id,
-            )
-            .order_by(CashBalance.created_at.desc(), CashBalance.as_of.desc())
-            .limit(1)
-        )
-        snapshot = snapshot_row.one_or_none()
-        snapshot_balance: Decimal | None = None
-        snapshot_as_of: datetime | None = None
-        if snapshot is not None:
-            snapshot_balance = Decimal(str(snapshot[0]))
-            snapshot_as_of = snapshot[1]
-
+        # spec-122: investing_cash_balances is retired and read-only, so live
+        # reconciliation no longer compares against a frozen snapshot table.
         return (
             projected_balance,
             tx_count,
             transfer_count,
             order_count,
             dividend_count,
-            snapshot_balance,
-            snapshot_as_of,
+            None,
+            None,
         )
 
 

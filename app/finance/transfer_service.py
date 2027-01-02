@@ -4,8 +4,6 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
-
 from app.core.audit import AuditLogger
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.core.pagination import DEFAULT_LIMIT
@@ -23,7 +21,6 @@ from app.finance.schemas import (
     CapitalTransferUpdate,
 )
 from app.finance.statement_service import StatementService
-from app.investing.models import CashBalance as InvestingCashBalance
 
 
 class CapitalTransferService:
@@ -320,50 +317,6 @@ class CapitalTransferService:
         )
         transfer = await self.transfer_repository.create(transfer)
 
-        # Auto-update brokerage cash balance when transferring TO investing
-        if transfer_in.to_module == "investing" and self.cash_balance_repository is not None:
-            latest_cash = await self.cash_balance_repository.get_latest_for_account_currency(
-                workspace_id, to_account.id, transfer_in.to_currency_code
-            )
-            prev_balance = latest_cash.balance if latest_cash is not None else Decimal("0")
-            new_balance = prev_balance + transfer.net_amount_received
-            new_cash = InvestingCashBalance(
-                workspace_id=workspace_id,
-                user_id=actor_id,
-                account_id=to_account.id,
-                balance=new_balance,
-                currency=transfer_in.to_currency_code,
-                as_of=transfer.occurred_at,
-                trigger_type="transfer",
-                trigger_ref=transfer.public_id,
-            )
-            await self.cash_balance_repository.create(new_cash)
-
-        # Auto-update brokerage cash balance when transferring FROM investing
-        # (e.g. Groww -> ICICI). Decrements by gross_amount -- the amount that
-        # actually left the source account, in from_currency -- mirroring the
-        # to-side branch above. An investing-to-investing transfer runs both
-        # branches, producing two snapshots that share trigger_ref=transfer.public_id;
-        # delete_transfer/update_transfer disambiguate them by account_id (see
-        # get_by_trigger_ref_and_account).
-        if transfer_in.from_module == "investing" and self.cash_balance_repository is not None:
-            latest_cash = await self.cash_balance_repository.get_latest_for_account_currency(
-                workspace_id, from_account.id, transfer_in.from_currency_code
-            )
-            prev_balance = latest_cash.balance if latest_cash is not None else Decimal("0")
-            new_balance = prev_balance - transfer.gross_amount
-            new_cash = InvestingCashBalance(
-                workspace_id=workspace_id,
-                user_id=actor_id,
-                account_id=from_account.id,
-                balance=new_balance,
-                currency=transfer_in.from_currency_code,
-                as_of=transfer.occurred_at,
-                trigger_type="transfer",
-                trigger_ref=transfer.public_id,
-            )
-            await self.cash_balance_repository.create(new_cash)
-
         if audit_logger:
             from_module = (
                 transfer.from_module.value
@@ -411,87 +364,6 @@ class CapitalTransferService:
 
         return self._serialize_transfer(transfer, from_account, to_account)
 
-    async def _check_no_newer_snapshot(
-        self,
-        workspace_id: int,
-        linked: "InvestingCashBalance | None",
-    ) -> None:
-        """Raise ConflictError if any snapshot on the same (account, currency)
-        was created after the transfer's own snapshot, whatever its trigger
-        (order, dividend, another transfer, manual).
-
-        Snapshots are an append-only chain of absolute balances (each = previous
-        + delta), so deleting or editing a mid-chain row leaves every later row
-        -- and the displayed brokerage cash -- unchanged. The transfer would
-        change while the cash silently did not.
-        No-op when linked is None (that side of the transfer isn't
-        snapshot-managed -- its module wasn't "investing" at creation time, or
-        the transfer predates this snapshot behavior).
-        """
-        if linked is None:
-            return
-        # Newer snapshots on this account/currency, oldest-first. Deliberately
-        # not filtered by trigger_ref: order/dividend snapshots carry their own
-        # ids there, and filtering on the transfer's id matches nothing.
-        stmt = (
-            select(InvestingCashBalance)
-            .where(
-                InvestingCashBalance.workspace_id == workspace_id,
-                InvestingCashBalance.account_id == linked.account_id,
-                InvestingCashBalance.currency == linked.currency,
-                InvestingCashBalance.created_at > linked.created_at,
-            )
-            .order_by(InvestingCashBalance.created_at.asc())
-        )
-        result = await self.cash_balance_repository.session.execute(stmt)
-        newer = result.scalars().all()
-        if not newer:
-            return
-        account = await self.account_repository.get_by_id(workspace_id, linked.account_id)
-        account_name = account.name if account else str(linked.account_id)
-        raise ConflictError(
-            detail=(
-                f"{account_name} ({linked.currency}) has {len(newer)} "
-                f"newer balance snapshot(s) created after this transfer. "
-                f"Delete those order imports first, then delete these "
-                f"(oldest first): "
-                + ", ".join([
-                    f"{s.public_id} (created: {s.created_at.strftime('%Y-%m-%d')})"
-                    + (f" via batch {s.source_import_id}" if s.source_import_id else "")
-                    for s in newer
-                ])
-                + ". Then retry."
-            )
-        )
-
-    async def _check_no_newer_snapshot_for_account(
-        self,
-        workspace_id: int,
-        transfer: "CapitalTransfer",
-        account_id: int,
-        currency: str,
-    ) -> None:
-        """Raise ConflictError if the target account/currency a transfer is
-        being moved onto already has a snapshot created after this transfer.
-        Inserting a new snapshot for this transfer into that chain would land
-        it out of order, making later snapshots on that account arithmetically
-        stale. Unlike `_check_no_newer_snapshot` (which checks the account the
-        transfer's *existing* linked snapshot lives on), this checks the
-        *new* account/currency the transfer is moving to."""
-        newer_count = await self.cash_balance_repository.count_newer_than(
-            workspace_id, account_id, currency, transfer.created_at
-        )
-        if newer_count > 0:
-            account = await self.account_repository.get_by_id(workspace_id, account_id)
-            account_name = account.name if account else str(account_id)
-            raise ConflictError(
-                detail=(
-                    f"{account_name} ({currency}) has {newer_count} "
-                    f"newer balance snapshot(s) than this transfer. "
-                    f"Delete those order imports first, then retry."
-                )
-            )
-
     async def delete_transfer(
         self,
         workspace_id: int,
@@ -508,25 +380,6 @@ class CapitalTransferService:
         )
         to_account = await self.account_repository.get_by_id(workspace_id, transfer.to_account_id)
         before_snap = self._serialize_transfer(transfer, from_account, to_account)
-
-        to_linked = None
-        from_linked = None
-        if self.cash_balance_repository is not None:
-            to_linked = await self.cash_balance_repository.get_by_trigger_ref_and_account(
-                workspace_id, transfer.public_id, transfer.to_account_id
-            )
-            from_linked = await self.cash_balance_repository.get_by_trigger_ref_and_account(
-                workspace_id, transfer.public_id, transfer.from_account_id
-            )
-            # Check both sides before deleting either, so a conflict on one
-            # side doesn't leave the other side's snapshot already deleted.
-            await self._check_no_newer_snapshot(workspace_id, to_linked)
-            await self._check_no_newer_snapshot(workspace_id, from_linked)
-
-            if to_linked is not None:
-                await self.cash_balance_repository.delete(to_linked)
-            if from_linked is not None:
-                await self.cash_balance_repository.delete(from_linked)
 
         # Clear any statement match before deleting the row it references
         # (spec-078 INV-1: matching is metadata, never mutation — this only
@@ -665,45 +518,6 @@ class CapitalTransferService:
             or (transfer_in.occurred_at is not None and transfer_in.occurred_at != old_occurred_at)
         )
 
-        # Safety check: block if newer snapshots exist on either side's
-        # existing account/currency, OR on the target account/currency when
-        # the transfer is being moved to a different one. Both sides are
-        # resolved+checked before any field update, so a conflict on one side
-        # never leaves the other side already mutated.
-        to_linked = None
-        from_linked = None
-        if self.cash_balance_repository is not None:
-            if to_balance_affecting:
-                to_linked = await self.cash_balance_repository.get_by_trigger_ref_and_account(
-                    workspace_id, transfer.public_id, transfer.to_account_id
-                )
-                await self._check_no_newer_snapshot(workspace_id, to_linked)
-                if to_linked is not None and to_account is not None:
-                    to_account_changed = to_account.id != to_linked.account_id
-                    to_currency_changed = new_to_currency != to_linked.currency
-                    if to_account_changed or to_currency_changed:
-                        await self._check_no_newer_snapshot_for_account(
-                            workspace_id,
-                            transfer,
-                            to_account.id,
-                            new_to_currency,  # type: ignore[arg-type]
-                        )
-            if from_balance_affecting:
-                from_linked = await self.cash_balance_repository.get_by_trigger_ref_and_account(
-                    workspace_id, transfer.public_id, transfer.from_account_id
-                )
-                await self._check_no_newer_snapshot(workspace_id, from_linked)
-                if from_linked is not None and from_account is not None:
-                    from_account_changed = from_account.id != from_linked.account_id
-                    from_currency_changed = new_from_currency != from_linked.currency
-                    if from_account_changed or from_currency_changed:
-                        await self._check_no_newer_snapshot_for_account(
-                            workspace_id,
-                            transfer,
-                            from_account.id,
-                            new_from_currency,  # type: ignore[arg-type]
-                        )
-
         # Calculate proposed values for validation before mutating ORM object
         proposed_from_currency = (
             transfer_in.from_currency_code
@@ -789,92 +603,8 @@ class CapitalTransferService:
                 workspace_id, transfer.id
             )
 
-        # Rebuild cash balance snapshot(s) if balance-affecting fields changed.
-        # to_linked/from_linked were already resolved above (pre-update, keyed
-        # by the OLD account ids) -- reused here rather than re-fetched, since
-        # transfer.to_account_id/from_account_id now refer to the NEW account
-        # after the field updates above.
-        if self.cash_balance_repository is not None:
-            if to_balance_affecting:
-                account_changed = (
-                    transfer_in.to_account_id is not None
-                    and to_account is not None
-                    and to_linked is not None
-                    and to_account.id != to_linked.account_id
-                )
-                currency_changed = (
-                    transfer_in.to_currency_code is not None
-                    and to_linked is not None
-                    and transfer_in.to_currency_code != to_linked.currency
-                )
-
-                if to_linked is not None and (account_changed or currency_changed):
-                    # Delete old snapshot; create fresh one on the new account/currency
-                    await self.cash_balance_repository.delete(to_linked)
-                    prev = await self.cash_balance_repository.get_latest_for_account_currency(
-                        workspace_id,
-                        to_account.id,  # type: ignore[union-attr]
-                        new_to_currency,
-                    )
-                    prev_balance = prev.balance if prev is not None else Decimal("0")
-                    new_cash = InvestingCashBalance(
-                        workspace_id=workspace_id,
-                        user_id=actor_id,
-                        account_id=to_account.id,  # type: ignore[union-attr]
-                        balance=prev_balance + transfer.net_amount_received,
-                        currency=new_to_currency,
-                        as_of=transfer.occurred_at,
-                        trigger_type="transfer",
-                        trigger_ref=transfer.public_id,
-                    )
-                    await self.cash_balance_repository.create(new_cash)
-                elif to_linked is not None and new_net is not None:
-                    # In-place update: adjust by the delta
-                    to_linked.balance = to_linked.balance - old_net + new_net
-                    await self.cash_balance_repository.save(to_linked)
-
-            if from_balance_affecting:
-                account_changed = (
-                    transfer_in.from_account_id is not None
-                    and from_account is not None
-                    and from_linked is not None
-                    and from_account.id != from_linked.account_id
-                )
-                currency_changed = (
-                    transfer_in.from_currency_code is not None
-                    and from_linked is not None
-                    and transfer_in.from_currency_code != from_linked.currency
-                )
-
-                if from_linked is not None and (account_changed or currency_changed):
-                    # Delete old snapshot; create fresh one on the new account/currency
-                    await self.cash_balance_repository.delete(from_linked)
-                    prev = await self.cash_balance_repository.get_latest_for_account_currency(
-                        workspace_id,
-                        from_account.id,  # type: ignore[union-attr]
-                        new_from_currency,
-                    )
-                    prev_balance = prev.balance if prev is not None else Decimal("0")
-                    new_cash = InvestingCashBalance(
-                        workspace_id=workspace_id,
-                        user_id=actor_id,
-                        account_id=from_account.id,  # type: ignore[union-attr]
-                        balance=prev_balance - transfer.gross_amount,
-                        currency=new_from_currency,
-                        as_of=transfer.occurred_at,
-                        trigger_type="transfer",
-                        trigger_ref=transfer.public_id,
-                    )
-                    await self.cash_balance_repository.create(new_cash)
-                elif from_linked is not None and new_gross is not None:
-                    # In-place update: adjust by the delta. Note the sign is
-                    # opposite the to-side (which ADDS net, so its delta is
-                    # "- old + new"): the from-side snapshot was built as
-                    # prev_balance - old_gross, so restoring prev_balance and
-                    # re-subtracting new_gross is "+ old_gross - new_gross".
-                    from_linked.balance = from_linked.balance + old_gross - new_gross
-                    await self.cash_balance_repository.save(from_linked)
-
+        # spec-122: brokerage cash is derived directly from opening_balance + events,
+        # so transfers no longer write or update investing_cash_balances rows.
         after_snap = self._serialize_transfer(transfer, from_account, to_account)
         if audit_logger:
             changed = [k for k, v in after_snap.items() if before_snap.get(k) != v]

@@ -512,18 +512,13 @@ async def test_import_revert_invalidates_current_day_snapshots(client: AsyncClie
     )
     assert settings_resp.status_code == 200, settings_resp.text
 
-    # Seed cash then commit an investing-orders import that creates a holding.
-    cash_resp = await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": broker.json()["public_id"],
-            "balance": "100000.00",
-            "currency": "INR",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    # Seed opening_balance then commit an investing-orders import that creates a holding.
+    cash_resp = await client.patch(
+        f"/v1/finance/accounts/{broker.json()['public_id']}",
+        json={"opening_balance": "100000.00"},
         cookies=creds["cookies"],
     )
-    assert cash_resp.status_code == 201, cash_resp.text
+    assert cash_resp.status_code == 200, cash_resp.text
 
     files = {
         "file": (

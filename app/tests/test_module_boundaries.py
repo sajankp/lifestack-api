@@ -54,7 +54,6 @@ FROZEN_CROSS_DOMAIN_EDGES: frozenset[tuple[str, str]] = frozenset({
     ("finance/repository.py", "spending"),
     ("finance/router.py", "investing"),
     ("finance/router.py", "spending"),
-    ("finance/transfer_service.py", "investing"),
     ("health/measurements/repository.py", "auth"),
     ("health/measurements/weight_migration.py", "auth"),
     ("imports/cams_cas_import.py", "finance"),

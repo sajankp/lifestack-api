@@ -30,7 +30,6 @@ from app.finance.repository import (
     FxRateRepository,
 )
 from app.investing.models import (
-    CashBalance,
     Company,
     Dividend,
     Instrument,
@@ -93,21 +92,16 @@ class PerformanceService:
     async def create_snapshot(self, workspace_id: int, snapshot_date: date) -> None:
         holdings = await self.holding_repo.get_all_rows(workspace_id, limit=10000, offset=0)
         as_of_datetime = datetime.combine(snapshot_date, datetime.max.time(), UTC)
-        cash_balances = await self.cash_repo.get_latest_per_account_currency(
-            workspace_id, as_of=as_of_datetime
-        )
-        # Cash balances are legitimately added to any account type (reconciliation
-        # snapshots on bank/wallet accounts), but only brokerage cash belongs in
-        # the investing performance total -- mirrors the same filter in
-        # InvestingSummaryService.get_summary() (spec-050).
         if self.account_repo is None:
             raise ValidationError(detail="Account repository is required for performance snapshots")
-        if cash_balances:
-            accounts = await self.account_repo.list_workspace_account_rows(
-                workspace_id, limit=10000, offset=0
-            )
-            brokerage_ids = {a.id for a in accounts if a.account_type == "brokerage"}
-            cash_balances = [c for c in cash_balances if c.account_id in brokerage_ids]
+        accounts = await self.account_repo.list_workspace_account_rows(
+            workspace_id, limit=10000, offset=0
+        )
+        cash_balances = await self.cash_repo.get_derived_per_account_currency(
+            workspace_id, as_of=as_of_datetime, accounts=accounts
+        )
+        brokerage_ids = {a.id for a in accounts if a.account_type == "brokerage"}
+        cash_balances = [c for c in cash_balances if c.account_id in brokerage_ids]
         holdings_value = Decimal("0")
         total_cost = Decimal("0")
         cash_value = Decimal("0")
@@ -498,13 +492,15 @@ class PerformanceService:
             if as_of is not None
             else None
         )
-        cash_balances = await self.cash_repo.get_latest_per_account_currency(
-            workspace_id, as_of=cash_as_of
+        accounts = (
+            await self.account_repo.list_workspace_account_rows(workspace_id, limit=10000, offset=0)
+            if self.account_repo is not None
+            else None
         )
-        if self.account_repo is not None:
-            accounts = await self.account_repo.list_workspace_account_rows(
-                workspace_id, limit=10000, offset=0
-            )
+        cash_balances = await self.cash_repo.get_derived_per_account_currency(
+            workspace_id, as_of=cash_as_of, accounts=accounts
+        )
+        if accounts is not None:
             brokerage_ids = {a.id for a in accounts if a.account_type == "brokerage"}
             cash_balances = [c for c in cash_balances if c.account_id in brokerage_ids]
 
@@ -818,7 +814,7 @@ async def _live_cash_total(
     read the cash for a breakdown read the latest row per account/currency.
     Handing one to the other would change the reported total.
     """
-    cash_balances = await cash_repo.get_latest_per_account_currency(workspace_id, as_of=as_of)
+    cash_balances = await cash_repo.get_derived_per_account_currency(workspace_id, as_of=as_of)
     if not cash_balances:
         return Decimal("0.00")
 
@@ -883,7 +879,7 @@ class SummaryPrefetch:
     """
 
     accounts: Sequence[Account] | None = None
-    cash_balances: Sequence[CashBalance] | None = None
+    cash_balances: Sequence | None = None
     reporting_currency: str | None = None
     fx_lookup: dict[tuple[str, str], FxRate] | None = None
     fx_pairs: frozenset[tuple[str, str]] = frozenset()
@@ -940,29 +936,23 @@ class InvestingSummaryService:
         self, workspace_id: int, prefetch: SummaryPrefetch | None = None
     ) -> InvestingSummaryResponse:
         holdings = await self.holding_repo.get_all_rows(workspace_id, limit=10000, offset=0)
+        brokerage_ids: set[int] | None = None
+        prefetched_accounts: Sequence[Account] | None = None
+        if prefetch is not None and prefetch.accounts is not None:
+            prefetched_accounts = prefetch.accounts
+            brokerage_ids = {a.id for a in prefetch.accounts if a.account_type == "brokerage"}
+        elif self.account_repo is not None:
+            prefetched_accounts = await self.account_repo.list_workspace_account_rows(
+                workspace_id, limit=10000, offset=0
+            )
+            brokerage_ids = {a.id for a in prefetched_accounts if a.account_type == "brokerage"}
+
         if prefetch is not None and prefetch.cash_balances is not None:
             cash_balances = list(prefetch.cash_balances)
         else:
-            cash_balances = await self.cash_repo.get_latest_per_account_currency(workspace_id)
-        # Cash balances are legitimately added to any account type (reconciliation
-        # snapshots on bank/wallet accounts), but only brokerage cash belongs in
-        # the investing total -- otherwise a wallet account with both ledger
-        # activity (spending_total) and a manual cash-balance snapshot gets
-        # double-counted in net worth (spec-050).
-        #
-        # ``brokerage_ids`` is None when there is no account repository at all:
-        # in that case cash is NOT narrowed (the pre-existing behaviour). An
-        # empty set means "there are accounts but none is a brokerage account",
-        # which narrows the cash to nothing -- a different case, and one that
-        # must keep filtering.
-        brokerage_ids: set[int] | None = None
-        if prefetch is not None and prefetch.accounts is not None:
-            brokerage_ids = {a.id for a in prefetch.accounts if a.account_type == "brokerage"}
-        elif self.account_repo is not None:
-            accounts = await self.account_repo.list_workspace_account_rows(
-                workspace_id, limit=10000, offset=0
+            cash_balances = await self.cash_repo.get_derived_per_account_currency(
+                workspace_id, accounts=prefetched_accounts
             )
-            brokerage_ids = {a.id for a in accounts if a.account_type == "brokerage"}
         if brokerage_ids is not None:
             cash_balances = [c for c in cash_balances if c.account_id in brokerage_ids]
 

@@ -17,12 +17,10 @@ edited), so it is reversible by appending another. See app/investing/cash_audit.
 
 import argparse
 import asyncio
-from datetime import UTC, datetime
-from decimal import Decimal
 
 import app.core.database.models  # noqa: F401  (register every table so FKs resolve on INSERT)
 from app.core.database import postgres
-from app.investing.cash_audit import CorrectionRefusedError, apply_correction, audit_brokerage_cash
+from app.investing.cash_audit import audit_brokerage_cash
 
 
 async def _run(workspace_id: int | None, show_all: bool) -> int:
@@ -48,25 +46,13 @@ async def _run(workspace_id: int | None, show_all: bool) -> int:
 
 
 async def _apply(args: argparse.Namespace) -> int:
-    ref = f"audit-repair-{datetime.now(UTC):%Y%m%d}"
-    async with postgres.async_session_maker() as session:
-        try:
-            row = await apply_correction(
-                session,
-                workspace_id=args.workspace_id,
-                account_id=args.account_id,
-                currency=args.currency,
-                reviewed_expected=Decimal(args.expected),
-                source_ref=ref,
-            )
-        except CorrectionRefusedError as exc:
-            print(f"REFUSED: {exc}")
-            return 2
-        await session.commit()
+    _ = args
     print(
-        f"applied: appended snapshot {row.public_id} balance={row.balance} {row.currency} ({ref})"
+        "REFUSED: investing_cash_balances is retired and read-only (spec-122). "
+        "Run `uv run python -m scripts.validate_derived_cash --all` and update "
+        "accounts.opening_balance in Account Settings instead."
     )
-    return 0
+    return 2
 
 
 def main() -> None:

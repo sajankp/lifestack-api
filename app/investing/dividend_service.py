@@ -1,7 +1,6 @@
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from decimal import Decimal
 
 from app.core.audit import AuditLogger, snapshot_columns
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
@@ -13,7 +12,6 @@ from app.finance.repository import (
 )
 from app.investing.holding_service import MONEY_QUANT
 from app.investing.models import (
-    CashBalance,
     Dividend,
 )
 from app.investing.repository import (
@@ -126,25 +124,6 @@ class DividendService:
             return None
         holding = await self.holding_repository.get_by_unique_key(workspace_id, symbol, account_id)
         return holding.id if holding else None
-
-    async def _credit_cash(
-        self, workspace_id: int, user_id: int, account: Account, dividend: Dividend
-    ) -> None:
-        latest_cash = await self.cash_balance_repository.get_latest_for_account_currency(
-            workspace_id, account.id, dividend.currency
-        )
-        prev_balance = latest_cash.balance if latest_cash is not None else Decimal("0")
-        new_cash = CashBalance(
-            workspace_id=workspace_id,
-            user_id=user_id,
-            account_id=account.id,
-            balance=prev_balance + dividend.net_amount,
-            currency=dividend.currency,
-            as_of=datetime.combine(dividend.pay_date, datetime.min.time(), tzinfo=UTC),
-            trigger_type="dividend",
-            trigger_ref=dividend.public_id,
-        )
-        await self.cash_balance_repository.create(new_cash)
 
     async def _credit_spending(
         self, workspace_id: int, user_id: int, credit_account: Account, dividend: Dividend
@@ -287,9 +266,7 @@ class DividendService:
         dividend = await self.repository.create(dividend)
 
         target_acc = credit_account or account
-        if target_acc.account_type == "brokerage":
-            await self._credit_cash(workspace_id, user_id, target_acc, dividend)
-        else:
+        if target_acc.account_type != "brokerage":
             await self._credit_spending(workspace_id, user_id, target_acc, dividend)
 
         if audit_logger:
@@ -310,18 +287,6 @@ class DividendService:
             )
         return dividend, account
 
-    async def _check_no_newer_snapshot(self, workspace_id: int, linked: CashBalance) -> None:
-        newer_count = await self.cash_balance_repository.count_newer_than(
-            workspace_id, linked.account_id, linked.currency, linked.created_at
-        )
-        if newer_count > 0:
-            raise ConflictError(
-                detail=(
-                    "Cannot modify this dividend: a newer cash snapshot has been "
-                    "recorded on this account since it was created."
-                )
-            )
-
     async def delete_dividend(
         self,
         workspace_id: int,
@@ -331,14 +296,6 @@ class DividendService:
     ) -> None:
         dividend, _account = await self.get_dividend(workspace_id, public_id)
         before_snap = _snapshot_dividend(dividend)
-
-        credit_acc_id = dividend.credit_account_id or dividend.account_id
-        linked = await self.cash_balance_repository.get_by_trigger_ref_and_account(
-            workspace_id, dividend.public_id, credit_acc_id
-        )
-        if linked is not None:
-            await self._check_no_newer_snapshot(workspace_id, linked)
-            await self.cash_balance_repository.delete(linked)
 
         if self.transaction_repository is not None:
             tx = await self.transaction_repository.get_by_source_ref(
@@ -440,15 +397,6 @@ class DividendService:
         }
         needs_cash_update = bool(cash_affecting.intersection(update_data.keys()))
 
-        old_credit_acc_id = dividend.credit_account_id or dividend.account_id
-        linked = None
-        if needs_cash_update:
-            linked = await self.cash_balance_repository.get_by_trigger_ref_and_account(
-                workspace_id, dividend.public_id, old_credit_acc_id
-            )
-            if linked is not None:
-                await self._check_no_newer_snapshot(workspace_id, linked)
-
         if "symbol" in update_data:
             dividend.holding_id = await self._resolve_holding(
                 workspace_id, account.id, update_data["symbol"]
@@ -462,8 +410,6 @@ class DividendService:
         dividend = await self.repository.save(dividend)
 
         if needs_cash_update:
-            if linked is not None:
-                await self.cash_balance_repository.delete(linked)
             if self.transaction_repository is not None:
                 old_tx = await self.transaction_repository.get_by_source_ref(
                     workspace_id, "system", f"dividend:{dividend.public_id}"
@@ -477,9 +423,7 @@ class DividendService:
                     workspace_id, dividend.credit_account_id
                 )
             target = target_acc or account
-            if target.account_type == "brokerage":
-                await self._credit_cash(workspace_id, dividend.user_id, target, dividend)
-            else:
+            if target.account_type != "brokerage":
                 await self._credit_spending(workspace_id, dividend.user_id, target, dividend)
 
         if audit_logger and actor_id is not None:

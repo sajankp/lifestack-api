@@ -20,6 +20,7 @@ _STATUS_TYPE_MAP: dict[int, str] = {
     404: "not-found",
     405: "method-not-allowed",
     409: "conflict",
+    410: "gone",
     422: "validation-error",
     429: "rate-limit-exceeded",
 }
@@ -31,6 +32,7 @@ _STATUS_HINT_MAP: dict[int, str] = {
     404: "Confirm the resource exists in the current workspace.",
     405: "Use a supported HTTP method for this endpoint.",
     409: "Resolve conflicting state and retry.",
+    410: "This endpoint is retired; use the replacement setting or endpoint.",
     422: "Fix invalid fields and retry the request.",
     429: "Wait and retry after the rate limit window.",
     500: "Retry later or contact support if the problem persists.",
@@ -114,6 +116,12 @@ class ConflictError(APIError):
     type_str = "conflict"
     title = "Conflict"
     status_code = 409
+
+
+class GoneError(APIError):
+    type_str = "gone"
+    title = "Gone"
+    status_code = 410
 
 
 class ValidationError(APIError):

@@ -24,7 +24,7 @@ is a statement of what the balance was when it was recorded.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import func, or_, select
@@ -192,45 +192,13 @@ async def apply_correction(
     reviewed_expected: Decimal,
     source_ref: str,
 ) -> CashBalance:
-    """Append ONE manual snapshot that sets the account to its recomputed balance.
+    """Deprecated under spec-122: ``investing_cash_balances`` is retired and read-only.
 
-    Append-only: history is never edited or deleted, so it is reversible by
-    appending another snapshot. Refuses unless the recomputed expected balance
-    equals what the operator reviewed, so a stale dry-run cannot be applied.
-    Does not commit; the caller owns the transaction.
+    Always raises ``CorrectionRefusedError``. Use ``scripts/validate_derived_cash.py``
+    and set ``accounts.opening_balance`` in Account Settings instead.
     """
-    rows = await audit_brokerage_cash(session, workspace_id, account_id, currency)
-    if len(rows) != 1:
-        raise CorrectionRefusedError("no unique brokerage cash series for that account/currency")
-    row = rows[0]
-    if row.drift == 0:
-        raise CorrectionRefusedError("no drift: stored balance already matches the ledger")
-    if row.expected_balance != reviewed_expected:
-        raise CorrectionRefusedError(
-            f"expected balance is now {row.expected_balance}, not the reviewed {reviewed_expected}"
-        )
-    latest = (
-        await session.execute(
-            select(CashBalance)
-            .where(
-                CashBalance.workspace_id == workspace_id,
-                CashBalance.account_id == account_id,
-                CashBalance.currency == currency,
-            )
-            .order_by(CashBalance.created_at.desc(), CashBalance.id.desc())
-            .limit(1)
-        )
-    ).scalar_one()
-    correction = CashBalance(
-        workspace_id=workspace_id,
-        user_id=latest.user_id,
-        account_id=account_id,
-        balance=row.expected_balance,
-        currency=currency,
-        as_of=datetime.now(UTC),
-        source_type="manual",
-        source_ref=source_ref,
+    _ = (session, workspace_id, account_id, currency, reviewed_expected, source_ref)
+    raise CorrectionRefusedError(
+        "investing_cash_balances is retired and read-only (spec-122). "
+        "Use scripts/validate_derived_cash.py and update accounts.opening_balance instead."
     )
-    session.add(correction)
-    await session.flush()
-    return correction

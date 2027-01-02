@@ -258,9 +258,8 @@ async def rollback_investing_orders_import(
         return 0
 
     affected = {(o.symbol, o.account_id) for o in orders}
-    await repository.delete_cash_balances_by_trigger_refs(
-        workspace_id, "order", [o.public_id for o in orders]
-    )
+    # spec-122: derived cash updates automatically when order rows are deleted;
+    # frozen legacy investing_cash_balances rows are left untouched.
     deleted_records = await repository.delete_investing_orders_for_batch(
         workspace_id, import_batch_id
     )

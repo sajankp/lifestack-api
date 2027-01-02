@@ -1473,7 +1473,7 @@
     },
     {
       "annotations": null,
-      "description": "Get read-only brokerage (investing) cash balances for an authorized workspace.\n\nReturns the latest ``investing_cash_balances`` snapshot per active\nbrokerage account, with currency and as-of timestamp. Spending\naccounts (wallet/bank/card) are excluded — use ``get_account_balances``\nfor those.",
+      "description": "Get read-only brokerage (investing) cash balances for an authorized workspace.\n\nReturns the derived cash balance (``opening_balance`` plus transfers,\norders, and dividends) per active brokerage account, with currency and\nlatest activity timestamp. Spending accounts (wallet/bank/card) are\nexcluded — use ``get_account_balances`` for those.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {

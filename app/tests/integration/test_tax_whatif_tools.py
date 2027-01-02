@@ -67,7 +67,12 @@ async def _account(
 ) -> str:
     res = await client.post(
         "/v1/finance/accounts",
-        json={"name": name, "account_type": "brokerage", "default_currency_code": currency},
+        json={
+            "name": name,
+            "account_type": "brokerage",
+            "default_currency_code": currency,
+            "opening_balance": "10000000",
+        },
     )
     assert res.status_code == 201, res.text
     account_id = res.json()["public_id"]
@@ -76,16 +81,6 @@ async def _account(
             f"/v1/finance/accounts/{account_id}", json={"market_scope": market_scope}
         )
         assert patch.status_code == 200, patch.text
-    res = await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_id,
-            "balance": "10000000",
-            "currency": currency,
-            "as_of": (NOW - timedelta(days=2000)).isoformat(),
-        },
-    )
-    assert res.status_code == 201, res.text
     return account_id
 
 

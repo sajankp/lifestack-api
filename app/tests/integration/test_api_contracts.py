@@ -168,15 +168,11 @@ async def test_investing_account_currency_selector_contracts(client: AsyncClient
 
     account_id = account_body["public_id"]
 
-    await client.post(
-        "/v1/investing/cash-balances",
-        json={
-            "account_id": account_id,
-            "balance": "1950.00",
-            "currency": "USD",
-            "as_of": datetime.now(UTC).isoformat(),
-        },
+    patch_res = await client.patch(
+        f"/v1/finance/accounts/{account_id}",
+        json={"opening_balance": "1950.00"},
     )
+    assert patch_res.status_code == 200
     order_res = await client.post(
         "/v1/investing/orders",
         json={
@@ -195,6 +191,7 @@ async def test_investing_account_currency_selector_contracts(client: AsyncClient
     assert holding_body["account_name"] == account_body["name"]
     assert holding_body["currency"] == "USD"
 
+    # spec-122: cash-balances write endpoints are retired (read-only)
     create_cash = await client.post(
         "/v1/investing/cash-balances",
         json={
@@ -204,10 +201,7 @@ async def test_investing_account_currency_selector_contracts(client: AsyncClient
             "as_of": (datetime.now(UTC) - timedelta(minutes=5)).isoformat(),
         },
     )
-    assert create_cash.status_code == 201
-    cash_body = create_cash.json()
-    assert cash_body["account_name"] == account_body["name"]
-    assert cash_body["currency"] == "USD"
+    assert create_cash.status_code == 410
 
 
 @pytest.mark.asyncio
